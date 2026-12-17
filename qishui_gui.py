@@ -13,6 +13,7 @@ import atexit
 import hashlib
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -40,6 +41,13 @@ sys.path.insert(0, BASE_DIR)
 import qishui_auto as q  # noqa: E402
 import ios_wda  # noqa: E402
 
+try:                        # 实时视频流（scrcpy + PyAV）；缺依赖时自动退回截图预览
+    import qishui_stream
+    STREAM_IMPORT_ERROR = ""
+except Exception as _stream_exc:      # pragma: no cover
+    qishui_stream = None
+    STREAM_IMPORT_ERROR = str(_stream_exc)
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -49,6 +57,19 @@ PORT = int(os.environ.get("QISHUI_PORT") or 8788)
 PREVIEW_WIDTH = 720
 JPEG_QUALITY = 76
 MAX_LOG = 400
+# 实时视频流参数：30 fps 是手感分水岭（60 fps 手机端编码扛不住，会反向增延迟）
+# 手机端也缩到 720 宽编码：1200×2608 全分辨率手机编码器只跑得动 3~4 fps，
+# 缩到 720 后能稳 30 fps，识别坐标再由 qishui_auto 放大回设备分辨率
+STREAM_FPS = max(5, min(60, int(os.environ.get("QISHUI_STREAM_FPS") or 30)))
+STREAM_BITRATE = max(2000000, int(os.environ.get("QISHUI_STREAM_BR") or 8000000))
+STREAM_DEV_SIZE = max(0, int(os.environ.get("QISHUI_STREAM_DEV_SIZE") or 1560))
+STREAM_ENC_WIDTH = max(240, int(os.environ.get("QISHUI_STREAM_W") or 720))
+STREAM_ENC_KBPS = max(500, int(os.environ.get("QISHUI_STREAM_KBPS") or 3000))
+STREAM_JAR = os.path.join(BASE_DIR, "tools", "scrcpy-server-v4.0.jar")
+# 无线调试的 adb 隧道吞吐远低于 USB（实测 USB 30fps 时无线只有几 KB/s 的量级），
+# 所以 WiFi 下自动降一档：长边 1080、4 Mbps，避免一上来就把隧道塞满
+STREAM_WIFI_DEV_SIZE = max(0, int(os.environ.get("QISHUI_WIFI_DEV_SIZE") or 1080))
+STREAM_WIFI_BITRATE = max(1500000, int(os.environ.get("QISHUI_WIFI_BR") or 4000000))
 VIP_FILE = os.path.join(BASE_DIR, "vip_state.json")
 SUPPORT_DIR = os.path.join(BASE_DIR, "support")
 SUPPORT_MANIFEST = os.path.join(SUPPORT_DIR, "manifest.json")
@@ -58,7 +79,6 @@ SUPPORT_MAX_BYTES = 4 * 1024 * 1024
 SUPPORT_ENC_EXT = ".enc"
 SUPPORT_KEY_NAME = ".key"
 SUPPORT_PUBLIC_KEY_B64 = "flBIRAA+UlJLYdPnvHVeVZZ+EKcWVgS8NBrCrL44NVg="
-AVATAR_PATH = os.path.join(BASE_DIR, "assets", "avatar.webp")
 _support_cipher_cache = {"v": None, "mtime": 0.0}
 
 
@@ -74,11 +94,18 @@ class State:
         self.start_ts = None
         self.frame = None
         self.frame_ts = 0.0
+        self.stream = None
+        self.stream_error = STREAM_IMPORT_ERROR
         self.device = {"connected": False, "model": "", "w": 0, "h": 0, "android": ""}
         self.device_ts = 0.0
         self.vip = {"start_days": 0, "per": 3, "cap": 30, "total": 0, "real_days": -1}
         self.real_ts = 0.0
         self.wda_prompt = False
+        # 页面按钮识别：每帧 OCR 一次，把当前页所有能认出来的文字都列出来
+        self.page_ocr = {"ts": 0.0, "ms": 0, "w": 0, "h": 0, "items": [], "error": ""}
+        self.page_ocr_seq = 0
+        # 开关：关掉后不再截图跑 OCR（省 CPU / 不再和点击抢 adb）
+        self.page_ocr_on = True
 
     def log(self, text, level="info"):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -374,16 +401,48 @@ def apply_real_days(n):
 
 # ============================ stdout 劫持 ============================
 class Tee:
+    """把 qishui_auto 里直接 print 的文本洗成统一格式再塞进网页日志：
+    去掉手写时间戳和「>>>」前缀，坐标统一成 → (x, y)，并按内容分色。"""
+
+    _TS = re.compile(r"[\[（(]\d{1,2}:\d{2}:\d{2}[\]）)]\s*")
+    _ARROW = re.compile(r"\s*<-\s*「([^」]*)」")
+    _VIA = re.compile(r"\s+via\s+[a-zA-Z_]+\s*")
+    _POS = re.compile(r"@\(\s*(\d+)\s*,\s*(\d+)\s*\)")
+
     def __init__(self, original):
         self.original = original
+
+    @classmethod
+    def normalize(cls, raw):
+        t = (raw or "").strip()
+        t = cls._TS.sub("", t)
+        t = re.sub(r"^[>›»\s]+", "", t)
+        t = cls._ARROW.sub(lambda m: " · 目标「%s」" % m.group(1), t)
+        t = cls._VIA.sub("", t)
+        t = cls._POS.sub(lambda m: "→ (%s, %s)" % (m.group(1), m.group(2)), t)
+        t = re.sub(r"\s{2,}", " ", t)
+        t = t.replace(" ·  · ", " · ").replace(" · ", "  ·  ")
+        return t.strip(" ·")
+
+    @staticmethod
+    def level_of(t):
+        if "点击" in t:
+            return "ok"
+        if any(k in t for k in ("错误", "失败", "异常", "拦截", "警告", "超时", "未找到", "不可用")):
+            return "warn"
+        if any(k in t for k in ("等待", "暂停", "跳过本轮")):
+            return "dim"
+        return "info"
 
     def write(self, s):
         try:
             self.original.write(s)
         except Exception:
             pass
-        if s and s.strip():
-            S.log(s, "dim")
+        for line in (s or "").splitlines():
+            t = self.normalize(line)
+            if t:
+                S.log(t, self.level_of(t))
         return len(s)
 
     def flush(self):
@@ -439,6 +498,252 @@ def detect_device(force=False):
     return apply_device_info(q.get_device_info(force=force))
 
 
+# ============================ 实时视频流 ============================
+WIFI_PORT_DEFAULT = 5555
+
+
+def _adb_devices():
+    """解析 adb devices -l，返回 [(serial, state)]。"""
+    out = q.adb(["devices", "-l"]) or ""
+    items = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            items.append((parts[0], parts[1]))
+    return items
+
+
+def _is_wifi_serial(serial):
+    return bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}:\d+$", serial or ""))
+
+
+def _device_ip(serial):
+    """读手机 wlan0 的 IPv4。"""
+    for cmd in (["shell", "ip", "-4", "addr", "show", "wlan0"],
+                ["shell", "ifconfig", "wlan0"]):
+        out = q.adb(cmd, serial=serial) or ""
+        m = re.search(r"inet\s+(?:addr:)?(\d{1,3}(?:\.\d{1,3}){3})", out)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def wifi_info():
+    devices = _adb_devices()
+    wifi = [s for s, st in devices if st == "device" and _is_wifi_serial(s)]
+    usb = [s for s, st in devices if st == "device" and not _is_wifi_serial(s)]
+    target = wifi[0] if wifi else (usb[0] if usb else "")
+    ip = _device_ip(target) if target else ""
+    return {
+        "ok": True,
+        "devices": [{"serial": s, "wifi": _is_wifi_serial(s)} for s, st in devices if st == "device"],
+        "usb": usb, "wifi": wifi,
+        "ip": ip,
+        "port": WIFI_PORT_DEFAULT,
+        "tcp_port": (q.adb(["shell", "getprop", "service.adb.tcp.port"]) or "").strip(),
+        "connected": bool(wifi),
+    }
+
+
+def wifi_action(action, ip="", port=WIFI_PORT_DEFAULT):
+    """无线调试：tcpip 需要先用 USB 连一次；之后可以拔线。"""
+    port = int(port or WIFI_PORT_DEFAULT)
+    if action == "tcpip":
+        devices = _adb_devices()
+        usb = [s for s, st in devices if st == "device" and not _is_wifi_serial(s)]
+        if not usb:
+            return {"ok": False, "error": "先用 USB 连上手机再开无线调试"}
+        serial = usb[0]
+        addr = ip.strip() or _device_ip(serial)
+        out = q.adb(["tcpip", str(port)], serial=serial)
+        if out is None:
+            return {"ok": False, "error": "手机拒绝了 adb tcpip（部分机型需要 root 或开发者选项里的无线调试）"}
+        time.sleep(1.5)
+        if not addr:
+            return {"ok": False, "error": "读不到手机 IP，请确认手机和电脑在同一个 Wi-Fi"}
+        res = q.adb(["connect", "%s:%d" % (addr, port)]) or ""
+        ok = "connected" in res
+        S.log("无线调试：%s:%d %s" % (addr, port, "已连接" if ok else res.strip()[:60]),
+              "ok" if ok else "warn")
+        return {"ok": ok, "ip": addr, "port": port, "message": res.strip()[:120]}
+    if action == "connect":
+        addr = (ip or "").strip()
+        if not addr:
+            return {"ok": False, "error": "先填手机 IP"}
+        res = q.adb(["connect", "%s:%d" % (addr, port)]) or ""
+        ok = "connected" in res
+        S.log("无线调试：连接 %s:%d → %s" % (addr, port, res.strip()[:60]), "ok" if ok else "warn")
+        return {"ok": ok, "ip": addr, "port": port, "message": res.strip()[:120]}
+    if action == "disconnect":
+        addr = (ip or "").strip()
+        targets = [addr] if addr else [s for s, st in _adb_devices() if _is_wifi_serial(s)]
+        for t in targets:
+            q.adb(["disconnect", t])
+        S.log("无线调试：已断开 %s" % (", ".join(targets) or "无"), "dim")
+        return {"ok": True, "message": "已断开"}
+    return {"ok": False, "error": "未知操作"}
+
+
+def _stream_serial():
+    """流要绑定到具体设备：先用手填的序列号，没有再自动挑第一台。"""
+    try:
+        want = (q.PROFILE or {}).get("serial") or ""
+        if want:
+            return str(want).strip()
+        return q._any_serial() or ""
+    except Exception:
+        return ""
+
+
+def start_stream():
+    """起一路常驻 H.264：电脑端解码给识别用，浏览器端解码给预览用。"""
+    if qishui_stream is None:
+        S.stream_error = STREAM_IMPORT_ERROR or "实时流模块不可用"
+        return None
+    if q.PLATFORM != "android":
+        S.stream_error = "实时流仅支持 Android"
+        return None
+    if S.stream is not None:
+        if S.stream.alive():
+            return S.stream
+        try:
+            S.stream.stop()
+        except Exception:
+            pass
+        S.stream = None
+        q.set_device_stream(None)
+    if not os.path.exists(STREAM_JAR):
+        S.stream_error = "缺少 tools/scrcpy-server-v4.0.jar"
+        S.log("实时视频不可用：缺少 scrcpy-server，继续用截图预览", "warn")
+        return None
+    serial = _stream_serial()
+    if not serial:
+        S.stream_error = "未检测到设备"
+        return None
+    over_wifi = ":" in serial and "." in serial
+    dev_size = STREAM_WIFI_DEV_SIZE if over_wifi else STREAM_DEV_SIZE
+    bit_rate = STREAM_WIFI_BITRATE if over_wifi else STREAM_BITRATE
+    stream = qishui_stream.DeviceStream(
+        q.adb_path(), serial, STREAM_JAR,
+        logger=lambda text, level="info": S.log(text, level),
+        max_size=dev_size,   # 0 = 原始分辨率；720 才能稳 30fps，坐标另行放大
+        max_fps=STREAM_FPS,
+        bit_rate=bit_rate,
+        encode=True,
+        enc_fps=STREAM_FPS,
+        enc_bitrate=STREAM_ENC_KBPS * 1000,
+        enc_width=STREAM_ENC_WIDTH,
+        enc_gop=max(8, STREAM_FPS // 2))
+    stream.start()
+    S.stream = stream
+    S.stream_error = ""
+    q.set_device_stream(stream)
+    S.log("实时视频已启动：%s · 手机端 %d fps · %.0f Mbps · %d 宽 → 浏览器 %d 宽 %d fps"
+          % ("无线" if over_wifi else "USB", STREAM_FPS, bit_rate / 1e6,
+             dev_size or 0, STREAM_ENC_WIDTH, STREAM_FPS), "dim")
+    if over_wifi:
+        S.log("无线调试已自动降档（长边 %d / %.0f Mbps）；如果画面卡或没有画面，"
+              "先拔掉 USB 只用无线，或改回 USB" % (dev_size, bit_rate / 1e6), "warn")
+    start_page_ocr()
+    return stream
+
+
+def stream_status():
+    stream = S.stream
+    if stream is None:
+        return {"ok": False, "state": "off", "error": S.stream_error or "",
+                "fps": 0, "size": [], "bit_rate": 0}
+    info = stream.state()
+    info["ok"] = info.get("state") == "running"
+    return info
+
+
+# ============================ 页面按钮识别 ============================
+# 有浏览器在看画面时，每 0.6 秒对最新帧做一次全屏 OCR，把当前页面所有
+# 认出来的文字连同设备像素坐标一起给前端；点列表里的任意一行就能直接点手机。
+PAGE_OCR_INTERVAL = 0.3
+_page_ocr_thread = None
+
+
+def page_ocr_loop():
+    last_ts = 0.0
+    prev_small = None
+    last_ok = 0.0
+    while True:
+        try:
+            # 总开关：关掉就完全不截图、不跑 OCR（点击会更跟手，也不再吃 CPU）
+            if not S.page_ocr_on:
+                time.sleep(0.5)
+                continue
+            stream = S.stream
+            # 跑任务时也照常刷新，只是降频、并且不做「静止画面跳过」，
+            # 否则用户一边跑一边看面板，列表会整段冻住（之前就是这么卡的）
+            busy = S.running
+            if stream is None or not stream.alive() or stream.viewers() == 0:
+                time.sleep(0.4)
+                continue
+            img, ts = stream.frame()
+            if img is None or ts == last_ts or time.time() - ts > 1.5:
+                time.sleep(0.15)
+                continue
+            last_ts = ts
+            # 画面没动就别反复跑 OCR：整屏缩成 1/8 比一下，静止页 4 秒刷一次就够
+            try:
+                small = img[::8, ::8]
+                if prev_small is not None and prev_small.shape == small.shape:
+                    diff = float(np.abs(small.astype("int16")
+                                        - prev_small.astype("int16")).mean())
+                    if diff < 1.2 and time.time() - last_ok < (1.2 if busy else 4.0):
+                        time.sleep(0.2)
+                        continue
+                prev_small = small
+            except Exception:
+                pass
+            t0 = time.time()
+            h, w = img.shape[:2]
+            # 流本身缩过（716×1560），直接把坐标换算成手机真实像素，
+            # 不放大整图再识别，省一次大图重采样（OCR 本来也就按 720 宽跑）
+            try:
+                dw, dh = q.screen_size()
+            except Exception:
+                dw, dh = 0, 0
+            if not dw or not dh:
+                dw, dh = w, h
+            sx, sy = dw / float(w or 1), dh / float(h or 1)
+            nodes = q.ocr_nodes(img)
+            items = []
+            for row in nodes:
+                label, cx, cy = row[0], row[1], row[2]
+                x1, y1, x2, y2 = row[3], row[4], row[5], row[6]
+                items.append({
+                    "text": label,
+                    "x": int(round(cx * sx)), "y": int(round(cy * sy)),
+                    "x1": int(round(x1 * sx)), "y1": int(round(y1 * sy)),
+                    "x2": int(round(x2 * sx)), "y2": int(round(y2 * sy)),
+                    "xr": round(cx * sx / float(dw), 4),
+                    "yr": round(cy * sy / float(dh), 4),
+                })
+            items.sort(key=lambda it: (it["y"], it["x"]))
+            S.page_ocr = {"ts": time.time(), "ms": int((time.time() - t0) * 1000),
+                          "w": dw, "h": dh, "items": items, "error": ""}
+            S.page_ocr_seq += 1
+            last_ok = time.time()
+        except Exception as exc:
+            S.page_ocr = dict(S.page_ocr, ts=time.time(), error=str(exc)[:120])
+            time.sleep(0.8)
+        time.sleep(1.0 if S.running else PAGE_OCR_INTERVAL)
+
+
+def start_page_ocr():
+    global _page_ocr_thread
+    if _page_ocr_thread is not None and _page_ocr_thread.is_alive():
+        return
+    if not q.ocr_available():
+        return
+    _page_ocr_thread = threading.Thread(target=page_ocr_loop, name="page-ocr", daemon=True)
+    _page_ocr_thread.start()
+
+
 # ============================ 画面 ============================
 def encode_frame(img):
     h, w = img.shape[:2]
@@ -450,17 +755,32 @@ def encode_frame(img):
 
 
 def preview_worker():
-    """空闲时尽可能连续抓帧（受限于 adb screencap 本身约 1~1.5s/张）"""
+    """维护 /api/frame 的 JPEG 兜底画面。有实时流时直接从流帧编码，
+    不再走 adb 截图；同一帧不重复编码，避免白耗 CPU 拖慢 OCR。"""
+    last_ts = 0.0
+    last_jpeg_ts = 0.0
     while True:
         try:
-            if not S.running and S.device.get("connected"):
-                if time.time() - S.frame_ts > 0.15:
-                    img = q.screenshot()
-                    if img is not None:
+            stream = S.stream
+            if stream is not None and stream.alive():
+                if time.time() - last_jpeg_ts >= 1.2:      # 兜底画面够用就行，别抢转码的 CPU
+                    img, ts = stream.frame()
+                    if img is not None and ts != last_ts:
                         jpg = encode_frame(img)
                         if jpg:
                             S.frame = jpg
                             S.frame_ts = time.time()
+                            last_ts = ts
+                    last_jpeg_ts = time.time()
+            elif not S.running and S.device.get("connected"):
+                img = q.screenshot()
+                ts = (q._frame_cache.get("ret_ts") or 0.0) if hasattr(q, "_frame_cache") else time.time()
+                if img is not None and ts != last_ts:
+                    jpg = encode_frame(img)
+                    if jpg:
+                        S.frame = jpg
+                        S.frame_ts = time.time()
+                        last_ts = ts
         except Exception:
             pass
         time.sleep(0.05)
@@ -583,6 +903,12 @@ def worker():
     if q.MUTE_ON_START:
         q.mute_on_start()
 
+    # 手机 + 电脑防休眠必须在本线程里设置（SetThreadExecutionState 是按线程生效的）
+    try:
+        q.keep_awake()
+    except Exception as e:
+        S.log(f"防休眠设置失败：{e}", "warn")
+
     # 只有缓存显示已到上限时才复核，普通启动不再为了读天数而卡住
     if cap_reached():
         try:
@@ -599,6 +925,10 @@ def worker():
             q.unmute()
         except Exception:
             pass
+        try:
+            q.keep_awake(False)
+        except Exception:
+            pass
         S.running = False
         return
 
@@ -609,6 +939,11 @@ def worker():
     S.start_ts = time.time()
     try:
         while not S.stop_flag.is_set():
+            if idle % 12 == 0:
+                try:
+                    q.ensure_awake()
+                except Exception:
+                    pass
             # 任何路径下只要手机实测天数够上限就收工
             if cap_reached():
                 S.log("🎉 免费听已到上限 %d 天，自动停止挂机" % int(S.vip.get("cap", 30)), "ok")
@@ -692,6 +1027,10 @@ def worker():
             q.unmute()
         except Exception:
             pass
+        try:
+            q.keep_awake(False)
+        except Exception:
+            pass
         S.running = False
         S.stop_flag.clear()
         S.log("已停止", "warn")
@@ -724,6 +1063,8 @@ def start_run():
     S.rounds = 0
     S.running = True
     S.stop_flag.clear()
+    if q.PLATFORM == "android" and (S.stream is None or not S.stream.alive()):
+        start_stream()
     S.log("开始运行", "ok")
     threading.Thread(target=worker, daemon=True).start()
     return {"started": True, "running": True}
@@ -783,8 +1124,7 @@ body::after{
   border:1px solid rgba(255,255,255,.85);
   border-radius:20px;
   box-shadow:0 12px 34px rgba(70,90,160,.16), inset 0 1px 0 rgba(255,255,255,.95);
-  backdrop-filter:blur(26px) saturate(180%);
-  -webkit-backdrop-filter:blur(26px) saturate(180%);
+  
 }
 
 /* ── 左列：项目名 ── */
@@ -880,6 +1220,20 @@ body.dark .note{color:#e0b070;background:rgba(255,180,60,.09);border-color:rgba(
 .cfg2{display:grid;grid-template-columns:1fr 1fr;gap:7px}
 .cfg2 .cfgrow span{flex:0 0 30px}
 .cfghint{font-size:11px;line-height:1.6;color:#5b6484}
+.wifi-block{margin-top:10px;padding:9px 10px;border-radius:12px;
+  background:rgba(124,155,255,.08);border:1px solid rgba(124,155,255,.20)}
+.wifi-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+.wifi-head b{font-size:11px;font-weight:600;color:#2c3355}
+.wifi-chip{padding:2px 7px;border-radius:999px;font-size:10px;font-weight:600;
+  background:rgba(140,150,180,.18);color:#5b6484;white-space:nowrap}
+.wifi-chip.on{background:rgba(43,188,120,.16);color:#0f8b52}
+.wifi-row{display:grid;grid-template-columns:minmax(0,1fr) 62px;gap:6px;margin-bottom:6px}
+.wifi-ip,.wifi-port{padding:6px 8px;border-radius:9px;font-size:12px;color:#20263d;
+  background:#fff;border:1px solid rgba(120,140,190,.30);min-width:0}
+.wifi-btns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
+.wifi-tip{margin:7px 0 0;font-size:10.5px;line-height:1.55;color:#5b6484}
+.wifi-tip.ok{color:#0f8b52}
+.wifi-tip.error{color:#c02b4e}
 .devmeta{padding:7px 9px;border-radius:10px;background:rgba(124,155,255,.10);
   border:1px solid rgba(124,155,255,.18);font-size:11px;line-height:1.55;color:#3d4468;
   word-break:break-all}
@@ -893,9 +1247,13 @@ body.dark .note{color:#e0b070;background:rgba(255,180,60,.09);border-color:rgba(
 .preview img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
 .badge{position:absolute;top:8px;left:8px;z-index:2;font-size:10.5px;padding:3px 7px;
   border-radius:8px;color:#fff;background:rgba(20,24,40,.55);
-  border:1px solid rgba(255,255,255,.22);backdrop-filter:blur(8px)}
+  border:1px solid rgba(255,255,255,.22);}
 .empty{font-size:12px;color:#8f97b4;text-align:center;line-height:1.8}
-.hint{font-size:11px;color:#5b6484;line-height:1.6}
+.hint{font-size:11px;color:#5b6484;line-height:1.6;overflow-wrap:anywhere;word-break:break-word}
+.ver{display:inline-block;margin-left:7px;padding:1px 6px;border-radius:6px;vertical-align:2px;
+  font-size:10px;font-weight:600;letter-spacing:0;color:#0a84ff;
+  background:rgba(10,132,255,.12);white-space:nowrap}
+body.dark .ver{color:#6cb4ff;background:rgba(10,132,255,.2)}
 /* ===== 暗色主题（body.dark 时生效） ===== */
 body.dark{color:#e6e8ee}
 body.dark::before{background:linear-gradient(150deg,#0a0b12,#0e0b18 40%,#07080f 100%)}
@@ -999,8 +1357,7 @@ body::before,body::after{display:none}
     inset 0 1px 0 rgba(255,255,255,.92),
     inset 0 -1px 0 rgba(255,255,255,.20),
     0 24px 55px rgba(30,50,90,.13),0 2px 8px rgba(30,50,90,.05);
-  backdrop-filter:blur(30px) saturate(200%) brightness(1.04);
-  -webkit-backdrop-filter:blur(30px) saturate(200%) brightness(1.04)}
+  }
 .glass::after{content:"";position:absolute;left:16px;right:16px;top:0;height:1px;
   border-radius:1px;pointer-events:none;
   background:linear-gradient(90deg,transparent,rgba(255,255,255,.96),transparent)}
@@ -1022,8 +1379,7 @@ body::before,body::after{display:none}
   border-radius:17px;border:1px solid rgba(255,255,255,.66);
   background:linear-gradient(135deg,rgba(255,255,255,.55),rgba(255,255,255,.26));
   box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 7px 20px rgba(30,50,90,.08);
-  backdrop-filter:blur(18px) saturate(180%);
-  -webkit-backdrop-filter:blur(18px) saturate(180%)}
+  }
 .plat-btn{display:flex;align-items:center;gap:9px;padding:7px 14px 7px 8px;
   border:0;border-radius:13px;background:transparent;cursor:pointer;
   transition:background .18s,box-shadow .18s,transform .12s}
@@ -1236,14 +1592,12 @@ body.dark .wda-log{background:rgba(0,0,0,.22);border-color:rgba(255,255,255,.06)
 
 /* ================= 支持弹窗 ================= */
 .modal{position:fixed;inset:0;z-index:80;display:none;align-items:center;justify-content:center;
-  padding:18px;background:rgba(12,16,28,.30);
-  backdrop-filter:blur(17px) saturate(130%);-webkit-backdrop-filter:blur(17px) saturate(130%)}
+  padding:18px;background:rgba(12,16,28,.30);}
 .modal.show{display:flex}
 .sheet{width:min(480px,100%);max-height:calc(100vh - 36px);overflow:auto;position:relative;
   background:linear-gradient(145deg,rgba(255,255,255,.93),rgba(255,255,255,.76));
   border:1px solid rgba(255,255,255,.86);border-radius:28px;padding:22px 22px 18px;
-  backdrop-filter:blur(40px) saturate(200%);
-  -webkit-backdrop-filter:blur(40px) saturate(200%);
+  
   box-shadow:0 40px 100px rgba(20,30,60,.28),inset 0 1px 0 rgba(255,255,255,.96);
   animation:sheetIn .26s cubic-bezier(.22,.9,.24,1)}
 @keyframes sheetIn{from{opacity:0;transform:translateY(18px) scale(.98)}
@@ -1515,16 +1869,145 @@ body.dark .sheet::-webkit-scrollbar-thumb:hover{background:rgba(235,235,245,.36)
   object-fit:contain;border-radius:27px;
   box-shadow:0 0 0 6px #f5f6f8,0 0 0 7px rgba(60,60,67,.12),
     0 24px 46px rgba(30,41,59,.18),0 5px 14px rgba(30,41,59,.10)}
+.preview-card .preview canvas{
+  position:absolute;z-index:1;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:auto;height:auto;max-width:calc(100% - 50px);max-height:calc(100% - 30px);
+  border-radius:27px;cursor:crosshair;touch-action:none;
+  user-select:none;-webkit-user-select:none;
+  box-shadow:0 0 0 6px #f5f6f8,0 0 0 7px rgba(60,60,67,.12),
+    0 24px 46px rgba(30,41,59,.18),0 5px 14px rgba(30,41,59,.10)}
+.preview-card .preview canvas:active{filter:brightness(.97)}
+.tapdot{position:absolute;z-index:5;width:26px;height:26px;margin:-13px 0 0 -13px;
+  border-radius:50%;border:2px solid rgba(255,255,255,.95);pointer-events:none;
+  background:rgba(0,122,255,.55);box-shadow:0 0 0 2px rgba(0,122,255,.35),0 4px 12px rgba(0,0,0,.28);
+  opacity:0;transform:scale(.6);transition:opacity .28s,transform .28s}
+.tapdot.on{opacity:1;transform:scale(1)}
+.tapdot.drag{width:34px;height:34px;margin:-17px 0 0 -17px;
+  background:rgba(0,122,255,.30);border-color:rgba(0,122,255,.95);
+  transition:opacity .1s,transform .1s,width .1s,height .1s,margin .1s}
+.calib{margin:10px 0 0;border-radius:14px;background:rgba(255,255,255,.72);
+  border:1px solid rgba(60,60,67,.08);overflow:hidden}
+.calib>summary{cursor:pointer;padding:9px 12px;font-size:11.5px;font-weight:600;color:#3a3a3c;
+  list-style:none;display:flex;align-items:center;justify-content:space-between}
+.calib>summary::-webkit-details-marker{display:none}
+.calib>summary::after{content:"展开";font-weight:400;font-size:10.5px;color:#8e8e93}
+.calib[open]>summary::after{content:"收起"}
+.calib-tip{font-weight:400;font-size:10.5px;color:#8e8e93;margin-left:6px;flex:1;text-align:right}
+.calib-list{padding:2px 12px 6px;display:flex;flex-direction:column;gap:6px;max-height:210px;overflow:auto}
+.calib-row{display:grid;grid-template-columns:1fr 62px 62px 44px;gap:6px;align-items:center}
+.calib-name{font-size:11px;color:#1c1c1e;line-height:1.35;min-width:0}
+.calib-name i{display:block;font-style:normal;font-size:9.5px;color:#8e8e93;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.calib-row input{height:26px;padding:0 6px;font-size:11px;border-radius:8px;text-align:center;
+  border:1px solid rgba(60,60,67,.14);background:#fff;color:#1c1c1e;min-width:0}
+.calib-row input:focus{outline:none;border-color:#0a84ff;box-shadow:0 0 0 3px rgba(10,132,255,.14)}
+.calib-pick{height:26px;font-size:10.5px;border-radius:8px;cursor:pointer;border:0;
+  background:rgba(10,132,255,.12);color:#0a84ff;font-weight:600}
+.calib-pick:hover{background:rgba(10,132,255,.2)}
+.calib-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding:0 12px 11px}
+.calib-actions .btn.mini{height:30px;font-size:11px}
+body.dark .calib{background:rgba(28,28,30,.72);border-color:rgba(255,255,255,.08)}
+body.dark .calib>summary{color:#f2f2f7}
+body.dark .calib-name{color:#f2f2f7}
+body.dark .calib-row input{background:rgba(44,44,46,.9);border-color:rgba(255,255,255,.12);color:#f2f2f7}
 .preview-card .preview .badge{z-index:3}
 .preview-card .preview .empty{z-index:2;position:relative;max-width:280px;padding:18px}
-.preview-card .hint{position:absolute;z-index:4;left:50%;bottom:18px;margin:0;
-  transform:translateX(-50%);padding:3px 8px;border-radius:8px;white-space:nowrap;
+.preview-tools{display:flex;align-items:center;gap:7px}
+.lat-chip{font-size:10.5px;font-weight:600;color:#0a7d33;background:rgba(52,199,89,.14);
+  padding:3px 8px;border-radius:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.lat-chip.warn{color:#9a6400;background:rgba(255,159,10,.16)}
+.lat-chip.bad{color:#b3261e;background:rgba(255,69,58,.16)}
+.tapinfo{min-height:0;font-size:10.5px;color:#8e8e93;text-align:center;margin-top:3px}
+body.dark .lat-chip{color:#30d158;background:rgba(48,209,88,.16)}
+body.dark .lat-chip.warn{color:#ffd60a;background:rgba(255,214,10,.14)}
+body.dark .lat-chip.bad{color:#ff6961;background:rgba(255,105,97,.16)}
+.preview-card .hint{position:relative;z-index:4;left:auto;bottom:auto;
+  margin:8px auto 0;transform:none;padding:3px 9px;border-radius:8px;white-space:nowrap;
+  width:max-content;max-width:100%;
   background:rgba(255,255,255,.72);color:#6e6e73;text-align:center;font-size:10px;
-  border:1px solid rgba(60,60,67,.06);
-  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+  border:1px solid rgba(60,60,67,.06);}
 .preview-card.zoomed .preview img{height:calc(100% - 24px);max-width:calc(100% - 26px)}
 
-.config-panel{padding:14px;overflow:visible;overscroll-behavior:contain}
+/* ---- 侧栏：页面按钮 / 点击记录 / 坐标 ---- */
+.side-block{margin-top:13px;padding-top:12px;border-top:1px solid rgba(60,60,67,.1)}
+.side-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
+.ocr-head-right{display:flex;align-items:center;gap:7px;flex:0 0 auto}
+/* 小号开关：给「页面按钮识别」开/关用 */
+.tog.sm{width:34px;height:19px;flex:0 0 34px}
+.tog.sm span::after{width:15px;height:15px;top:2px;left:2px}
+.tog.sm input:checked + span::after{transform:translateX(15px)}
+#ocrBlock.off .ocr-list{opacity:.4;pointer-events:none}
+#ocrBlock.off .side-tip{opacity:.55}
+.side-head h3{margin:0;font-size:12.5px;font-weight:700;color:#1c1c1e;letter-spacing:.2px}
+.side-chip{font-size:10px;padding:2px 7px;border-radius:7px;
+  background:rgba(10,132,255,.13);color:#0a84ff;font-weight:600;white-space:nowrap}
+.side-chip.soft{background:rgba(60,60,67,.08);color:#6e6e73}
+.side-tip{font-size:10px;line-height:1.55;color:#8e8e93;margin-bottom:7px}
+.ocr-list{display:flex;flex-direction:column;gap:4px;max-height:230px;overflow:auto;
+  padding-right:2px;border-radius:10px}
+.ocr-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:center;
+  padding:5px 7px;border-radius:9px;background:rgba(255,255,255,.66);
+  border:1px solid rgba(60,60,67,.07);cursor:pointer;transition:background .15s,border-color .15s}
+.ocr-row:hover{background:rgba(10,132,255,.08);border-color:rgba(10,132,255,.22)}
+.ocr-text{font-size:11px;color:#1c1c1e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ocr-xy{font-size:9.5px;color:#8e8e93;font-variant-numeric:tabular-nums}
+.ocr-save{height:22px;padding:0 7px;border:0;border-radius:7px;cursor:pointer;font-size:10px;
+  background:rgba(52,199,89,.16);color:#0a7d33;font-weight:700}
+.ocr-save:hover{background:rgba(52,199,89,.28)}
+.ocr-empty{font-size:10.5px;color:#8e8e93;padding:10px 4px;text-align:center}
+.click-list .ocr-row{cursor:pointer}
+.pt-head{display:none}
+.pt-list{display:flex;flex-direction:column;gap:7px;max-height:min(52vh,420px);overflow:auto;
+  padding:2px 2px 2px 0}
+.pt-row{display:flex;flex-direction:column;gap:6px;padding:8px 9px;border-radius:11px;
+  border:1px solid rgba(60,60,67,.1);background:rgba(255,255,255,.72);min-width:0}
+.pt-label{display:block;font-size:11.5px;font-weight:700;color:#1c1c1e;line-height:1.35;
+  word-break:break-word}
+.pt-desc{display:block;font-size:9.5px;color:#8e8e93;line-height:1.4;margin-top:2px;
+  word-break:break-word}
+.pt-ctrl{display:grid;grid-template-columns:1fr 1fr 46px;gap:6px;align-items:center;min-width:0}
+/* 极窄栏（手机 / 拖窄的窗口）：X、Y 各占一半，取点按钮独占一行，怎么窄都不挤 */
+@media (max-width:560px){
+  .pt-list{gap:6px;max-height:min(56vh,460px)}
+  .pt-row{padding:9px 10px;gap:7px}
+  .pt-label{font-size:13px;line-height:1.4}
+  .pt-desc{font-size:11px;line-height:1.45}
+  .pt-ctrl{grid-template-columns:1fr 1fr;gap:7px}
+  .pt-ctrl .pt-pick{grid-column:1 / -1;height:30px;font-size:12px}
+  .pt-row input{height:30px;font-size:13px}
+}
+.pt-row input{height:26px;padding:0 4px;font-size:11px;border-radius:7px;text-align:center;
+  border:1px solid rgba(60,60,67,.14);background:#fff;color:#1c1c1e;min-width:0;width:100%;
+  font-variant-numeric:tabular-nums}
+.pt-row input:focus{outline:none;border-color:#0a84ff;box-shadow:0 0 0 3px rgba(10,132,255,.14)}
+.pt-pick{height:26px;font-size:10px;border-radius:7px;cursor:pointer;border:0;
+  background:rgba(10,132,255,.12);color:#0a84ff;font-weight:700;padding:0 2px}
+.pt-pick:hover{background:rgba(10,132,255,.22)}
+.pt-pick.del{background:rgba(255,69,58,.13);color:#d70015}
+.pt-add{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin-top:8px}
+.pt-add input{height:28px;padding:0 8px;font-size:11px;border-radius:8px;
+  border:1px solid rgba(60,60,67,.14);background:#fff;color:#1c1c1e;min-width:0}
+.pt-add .btn.mini{height:28px;font-size:10.5px;padding:0 9px}
+.pt-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
+.pt-actions .btn.mini{height:30px;font-size:11px}
+body.dark .side-block{border-top-color:rgba(255,255,255,.1)}
+body.dark .side-head h3{color:#f2f2f7}
+body.dark .side-chip{background:rgba(10,132,255,.22);color:#6cb2ff}
+body.dark .side-chip.soft{background:rgba(255,255,255,.08);color:#aeaeb2}
+body.dark .ocr-row{background:rgba(44,44,46,.72);border-color:rgba(255,255,255,.08)}
+body.dark .ocr-row:hover{background:rgba(10,132,255,.16);border-color:rgba(10,132,255,.3)}
+body.dark .ocr-text{color:#f2f2f7}
+body.dark .pt-label{color:#f2f2f7}
+body.dark .pt-row{background:rgba(44,44,46,.6);border-color:rgba(255,255,255,.09)}
+body.dark .pt-row input,body.dark .pt-add input{background:rgba(44,44,46,.9);
+  border-color:rgba(255,255,255,.12);color:#f2f2f7}
+body.dark .wifi-block{background:rgba(10,132,255,.10);border-color:rgba(10,132,255,.22)}
+body.dark .wifi-head b{color:#f2f2f7}
+body.dark .wifi-ip,body.dark .wifi-port{background:rgba(44,44,46,.9);
+  border-color:rgba(255,255,255,.12);color:#f2f2f7}
+body.dark .wifi-tip{color:#9a9aa2}
+
+.config-panel{padding:14px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
 .config-panel::-webkit-scrollbar{width:5px}
 .config-panel::-webkit-scrollbar-thumb{background:rgba(118,118,128,.25);border-radius:99px}
 .config-panel .devmeta{max-height:none;margin:0 0 9px;padding:10px 11px;
@@ -1707,7 +2190,7 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
 }
 @media(max-width:1120px){
   body{overflow:auto}
-  .wrap{height:auto;min-height:100%;grid-template-columns:1fr;
+  .wrap{height:auto;min-height:100%;grid-template-columns:minmax(0,1fr);
     grid-template-areas:"top" "status" "workspace" "rail" "settings"}
   .topbar{flex-wrap:wrap}
   .plat-switch{margin-left:0;order:3;width:100%;justify-content:center}
@@ -1719,25 +2202,119 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
 }
 @media(max-width:760px){
   .rail{grid-template-columns:1fr}
-  .workspace{grid-template-columns:1fr;grid-template-rows:minmax(52vh,auto) 240px}
+  .workspace{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(52vh,auto) 240px}
   .preview-card{border-right:0;border-bottom:1px solid var(--ios-sep);
     border-radius:24px 24px 0 0}
   .logcard{border-left:0;border-radius:0 0 24px 24px}
   .pv{overflow:visible}
 }
 @media(max-width:560px){
-  .wrap{padding:10px;gap:10px}
-  .topbar{padding:11px 12px;gap:10px;border-radius:20px}
+  .wrap{padding:10px;gap:10px;grid-template-columns:minmax(0,1fr)}
+  .topbar{padding:11px 12px;gap:10px;border-radius:20px;min-width:0}
   .topbrand{min-width:0;flex:1}
   .topbrand .logo{width:38px;height:38px;border-radius:12px}
   .topbrand-text h1{font-size:19px}
   .supportbtn{padding:0 11px}
   .themebtn{padding:0 11px}
   .plat-btn{flex:1;justify-content:center}
+  .statusbar{min-width:0;gap:8px}
+  .status-text b{max-width:100%}
+  /* 窄屏下三列数字块改成两列，标签与输入框不再互相挤 */
+  .nums{grid-template-columns:1fr 1fr}
+  .vipmeta{gap:8px 12px}
   .modal{padding:10px}
   .sheet{padding:20px 16px 16px;border-radius:24px}
   .qr-stage{min-height:244px}
   .qr-img{width:220px;height:220px}
+}
+/* ================= 视觉美化 ================= */
+.wrap{gap:14px}
+.card.glass,.statusbar.glass,.topbar.glass,.workspace.glass{
+  border-radius:20px;
+  box-shadow:0 12px 32px -18px rgba(15,23,42,.28), 0 1px 0 rgba(255,255,255,.06) inset;
+  transition:box-shadow .28s ease;
+}
+.card.glass:hover{box-shadow:0 18px 44px -20px rgba(15,23,42,.34), 0 1px 0 rgba(255,255,255,.06) inset}
+.topbrand .logo{width:44px;height:44px;border-radius:14px;overflow:hidden;
+  background:linear-gradient(135deg,#22c1a4,#0ea5e9);
+  box-shadow:0 8px 20px -10px rgba(14,165,233,.8);
+  color:#fff;font-weight:700;font-size:19px;display:grid;place-items:center}
+.topbrand .logo span{line-height:1;letter-spacing:0}
+.btn{border-radius:14px;font-weight:600;letter-spacing:.4px;
+  box-shadow:0 8px 20px -14px rgba(0,0,0,.6);
+  transition:transform .16s ease,filter .16s ease,box-shadow .16s ease}
+.btn:hover{filter:brightness(1.06);box-shadow:0 10px 26px -14px rgba(0,0,0,.55)}
+.btn:active{transform:translateY(1px) scale(.99)}
+.btn:disabled{filter:saturate(.5);box-shadow:none}
+.stat .v,.vipdays,.vipmeta b{font-variant-numeric:tabular-nums}
+.ovbar{height:6px;margin-top:10px;border-radius:99px;overflow:hidden;background:rgba(0,0,0,.07)}
+.ovbar i{display:block;height:100%;width:0;border-radius:99px;
+  background:linear-gradient(90deg,#34c759,#0ea5e9);transition:width .7s cubic-bezier(.22,1,.36,1)}
+.ovtip{margin-top:9px;font-size:11px;line-height:1.6;color:#6e6e73}
+body.dark .ovbar{background:rgba(255,255,255,.10)}
+body.dark .ovtip{color:#aeaeb2}
+.panel-chip.run{background:rgba(52,199,89,.16);color:#1f8a3d;font-weight:600}
+body.dark .panel-chip.run{background:rgba(52,199,89,.22);color:#7ee2a0}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{border-radius:99px;background:rgba(0,0,0,.18)}
+body.dark ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.16)}
+/* ================= 视觉美化结束 ================= */
+/* ================= 日志排版 ================= */
+.logbox .ln{
+  display:grid;grid-template-columns:66px 1fr;align-items:baseline;
+  column-gap:10px;padding:3px 8px 3px 10px;border-radius:8px;
+  border-left:2px solid transparent;transition:background .15s ease;
+}
+.logbox .ln:hover{background:rgba(0,0,0,.035)}
+.logbox .ln .t{font-size:11px;color:#9a9aa0;font-variant-numeric:tabular-nums;letter-spacing:.2px}
+.logbox .ln .m{font-size:12.5px;line-height:1.65;word-break:break-word}
+.logbox .ln.ok{border-left-color:#34c759}
+.logbox .ln.ok .m{color:#1f7a3c;font-weight:500}
+.logbox .ln.warn{border-left-color:#ff9f0a}
+.logbox .ln.warn .m{color:#a86500}
+.logbox .ln.dim .m{color:#86868b}
+.logbox .ln.info .m{color:#3c3c43}
+body.dark .logbox .ln:hover{background:rgba(255,255,255,.05)}
+body.dark .logbox .ln .t{color:#8e8e93}
+body.dark .logbox .ln.ok .m{color:#7ee2a0}
+body.dark .logbox .ln.warn .m{color:#ffc46b}
+body.dark .logbox .ln.dim .m{color:#98989d}
+body.dark .logbox .ln.info .m{color:#e5e5ea}
+/* ================= 日志排版结束 ================= */
+/* ================= 布局微调 ================= */
+@media (max-width:1540px) and (min-width:761px){
+  .workspace{grid-template-columns:minmax(292px,38%) minmax(0,1fr)}
+}
+.logbox{padding:8px 4px 10px}
+.logbox .ln{grid-template-columns:54px minmax(0,1fr);column-gap:8px;padding:3px 6px}
+.logbox .ln .t{font-size:10.5px;white-space:nowrap}
+.logbox .ln .m{font-size:12px;line-height:1.7}
+.loghead{padding-bottom:8px;border-bottom:1px solid rgba(0,0,0,.05)}
+body.dark .loghead{border-bottom-color:rgba(255,255,255,.08)}
+.preview{border-radius:16px;overflow:hidden;background:rgba(0,0,0,.03)}
+body.dark .preview{background:rgba(255,255,255,.03)}
+/* ================= 布局微调结束 ================= */
+/* 参数卡按内容高度 */
+/* 右栏撑满整列高度并自己滚动：原来 align-self:start + overflow:visible，
+   窗口高度不够时「页面按钮识别 / 点击坐标 / 保存按钮」会被直接裁掉且滚不到 */
+aside.config-panel{align-self:stretch;min-height:0;max-height:100%}
+/* 极矮窗口（笔记本 768 高、或把窗口压扁）整页兜底可滚，免得内容被裁 */
+@media (max-height:680px) and (min-width:1121px){
+  html,body{overflow:auto}
+  .wrap{height:auto;min-height:100%}
+  .rail,.config-panel{max-height:none;overflow:visible}
+}
+/* 卡片压在背景层之上，避免被 .bg 盖住 */
+.card, .workspace, .logcard, .rail, .config-panel{position:relative;z-index:1}
+/* 背景层永远垫底 */
+.bg{position:fixed;inset:0;z-index:-1;pointer-events:none}
+/* 玻璃卡片补一层实底色，避免背景层透出导致看不清 */
+.card.glass,.statusbar.glass,.topbar.glass,.workspace.glass,.logcard,.sheet{
+  background-color:rgba(255,255,255,.86);
+}
+body.dark .card.glass,body.dark .statusbar.glass,body.dark .topbar.glass,
+body.dark .workspace.glass,body.dark .logcard,body.dark .sheet{
+  background-color:rgba(24,24,27,.82);
 }
 </style>
 </head>
@@ -1747,12 +2324,9 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
 <div class="wrap">
   <header class="topbar glass">
     <div class="topbrand">
-      <div class="logo avatar" title="guyue1337">
-        <span>汽</span>
-        <img src="/avatar.webp" alt="guyue1337 头像" onerror="this.remove()">
-      </div>
+      <div class="logo" aria-hidden="true"><span>汽</span></div>
       <div class="topbrand-text">
-        <h1>汽水音乐自动化</h1>
+        <h1>汽水音乐自动化<span class="ver" id="appVer" title="页面版本，看不到 v1.6.0 就是缓存了旧页面">v1.6.0</span></h1>
         <div class="sub">Android + iPhone 双平台控制台</div>
       </div>
     </div>
@@ -1819,7 +2393,7 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
           <div class="tog"><input type="checkbox" id="fastad"><span></span></div>
         </div>
       </div>
-      <details class="quickhelp" open>
+      <details class="quickhelp">
         <summary>连接步骤与使用说明</summary>
         <ol class="steps" id="guideSteps"></ol>
         <div class="note" id="guideNote"></div>
@@ -1849,38 +2423,18 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
       </div>
     </div>
 
-    <div class="card glass donate-card">
-      <span class="donate-head">
-        <span class="donate-ico"><svg viewBox="0 0 24 24" fill="none" stroke="#fff"
-          stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 8h12v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V8Z"/>
-          <path d="M16 9h1.8a2.7 2.7 0 0 1 0 5.4H16"/>
-          <path d="M7 3.4v1.9M11 3v2.3M15 3.4v1.9"/>
-        </svg></span>
-        <span class="donate-heading"><b>支持作者</b><small>支持项目持续更新</small></span>
-      </span>
-      <span class="donate-info">
-        <span class="donate-row"><em>作者</em><b>guyue1337</b></span>
-      </span>
-      <span class="donate-actions">
-        <button class="donate-action donate-support" id="supportBtn" type="button"
-          title="支持作者（完全自愿，不影响任何功能）">
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <path d="M8 14s-5.5-3.2-5.5-7A3.4 3.4 0 0 1 8 4a3.4 3.4 0 0 1 5.5 3c0 3.8-5.5 7-5.5 7Z"/>
-          </svg>支持作者
-        </button>
-        <a class="donate-action donate-github" href="https://github.com/guyue1337"
-          target="_blank" rel="noopener noreferrer" title="打开 guyue1337 的 GitHub 主页">
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38
-              0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53
-              .63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95
-              0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27
-              1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95
-              .29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
-          </svg>GitHub 主页
-        </a>
-      </span>
+    <div class="card glass live-card">
+      <div class="panel-head">
+        <h2>运行概览</h2>
+        <span class="panel-chip soft" id="ovChip">待机</span>
+      </div>
+      <div class="stats stats3">
+        <div class="stat"><div class="v" id="ovTime">00:00</div><div class="k">已运行</div></div>
+        <div class="stat"><div class="v b" id="ovRate">—</div><div class="k">轮 / 分钟</div></div>
+        <div class="stat"><div class="v" id="ovLeft">—</div><div class="k">距上限</div></div>
+      </div>
+      <div class="ovbar"><i id="ovbar"></i></div>
+      <div class="ovtip" id="ovTip">开始后显示实时进度与预估</div>
     </div>
 
   </section>
@@ -1892,14 +2446,20 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
           <span class="preview-live-dot" aria-hidden="true"></span>
           <h2>手机画面</h2>
         </div>
-        <button class="preview-expand" id="previewExpand" type="button">全屏预览</button>
+        <div class="preview-tools">
+          <span class="lat-chip" id="latChip" title="从手机采集到显示在你屏幕上耗时">— ms</span>
+          <button class="preview-expand" id="previewExpand" type="button">全屏预览</button>
+        </div>
       </div>
       <div class="preview">
         <span class="badge" id="pbadge">预览</span>
         <div class="empty" id="pempty">等待画面…<br>Android 检查 USB 调试，iPhone 检查 USB 信任</div>
         <img id="pimg" style="display:none" alt="手机画面">
+        <canvas id="pcanvas" style="display:none"></canvas>
+        <div class="tapdot" id="tapdot"></div>
       </div>
-      <div class="hint">手机亮屏 → 打开汽水音乐 → 进入广告页 → 开始运行</div>
+      <div class="hint" id="previewHint">点一下 = 点手机 · 按住不动 ≥0.65 秒 = 长按 · 按住拖动 = 滑动（刷视频/滚列表）</div>
+      <div class="tapinfo" id="tapInfo"></div>
     </section>
 
     <section class="logcard">
@@ -1927,6 +2487,26 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
     </div>
     <div class="cfmsg" id="cfmsg"></div>
     <div class="cfghint" id="cfgHint">Android：插 USB → 点「读取 Android 手机」→「保存参数」。</div>
+
+    <div class="wifi-block" id="wifiBlock">
+      <div class="wifi-head">
+        <b>无线调试（同一 Wi-Fi）</b>
+        <span class="wifi-chip" id="wifiChip">未连接</span>
+      </div>
+      <div class="wifi-row">
+        <input class="wifi-ip" id="wifiIp" type="text" inputmode="decimal"
+               placeholder="手机 IP，如 192.168.1.106" autocomplete="off">
+        <input class="wifi-port" id="wifiPort" type="number" min="1" max="65535" value="5555">
+      </div>
+      <div class="wifi-btns">
+        <button class="btn mini" id="wifiStart" type="button">USB 开无线</button>
+        <button class="btn mini ghost" id="wifiConnect" type="button">连接</button>
+        <button class="btn mini ghost" id="wifiDrop" type="button">断开</button>
+      </div>
+      <p class="wifi-tip" id="wifiMsg">
+        先用 USB 连一次 →「USB 开无线」→ 拔线后点「连接」。手机和电脑要在同一个 Wi-Fi。
+      </p>
+    </div>
 
     <div class="wda-card" id="wdaCard" role="button" tabindex="0"
       aria-label="打开旧版 iPhone 兼容配置">
@@ -1960,43 +2540,47 @@ body.dark .donate-github{color:#f1e2cc;border-color:rgba(255,255,255,.13);
       <div class="cfgrow iosrow"><span>WDA 地址</span><input id="cfWda" placeholder="自动使用 http://127.0.0.1:8100"></div>
       <div class="cfgrow iosrow"><span>Bundle</span><input id="cfBundle" placeholder="com.soda.music"></div>
     </div>
-  </aside>
-</div>
 
-<div class="modal" id="supportModal" role="dialog" aria-modal="true" aria-labelledby="supportTitle">
-  <div class="sheet">
-    <button class="sheet-close" id="supportClose" type="button" aria-label="关闭">✕</button>
-    <div class="support-hero">
-      <div class="appmark">汽</div>
-      <div class="support-eyebrow" id="supportEyebrow">关于本项目</div>
-      <h3 id="supportTitle">关于「汽水音乐自动化」</h3>
-      <p id="supportCopy">一个免费、无广告、纯本地运行的汽水音乐自动化工具。<br><b>所有功能永久免费。</b><br>如果它每天帮你省下几分钟，欢迎支持项目。</p>
-      <div class="support-free" id="supportFree">✓ 支持完全自愿 · 所有功能永久免费</div>
+    <div class="side-block" id="ocrBlock">
+      <div class="side-head">
+        <h3>页面按钮识别</h3>
+        <div class="ocr-head-right">
+          <span class="side-chip" id="ocrChip">等待画面</span>
+          <label class="tog sm" title="关掉后不再截图跑 OCR：省 CPU，点画面也更跟手">
+            <input type="checkbox" id="ocrOn" checked><span></span>
+          </label>
+        </div>
+      </div>
+      <div class="side-tip">每 0.6 秒识别一次当前页面，点任意一行就直接点手机；「存」把它记成坐标点。</div>
+      <div class="ocr-list" id="ocrList"></div>
     </div>
-    <div class="support-ask">
-      <span class="cup-mini"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M4 8h12v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V8Z"/>
-        <path d="M16 9h1.8a2.7 2.7 0 0 1 0 5.4H16"/>
-        <path d="M7 3.4v1.9M11 3v2.3M15 3.4v1.9"/>
-      </svg></span>
-      <span>如果它帮到了你，欢迎支持项目继续更新</span>
+
+    <div class="side-block">
+      <div class="side-head">
+        <h3>点击记录</h3>
+        <span class="side-chip soft" id="clickChip">0 次</span>
+      </div>
+      <div class="ocr-list click-list" id="clickList"></div>
     </div>
-    <div class="pay-tabs" id="payTabs" role="tablist" aria-label="选择支持方式">
-      <button class="pay-tab active" data-kind="wechat" type="button">微信</button>
-      <button class="pay-tab" data-kind="alipay" type="button">支付宝</button>
-    </div>
-    <div class="qr-stage" id="qrStage">
-      <img class="qr-img" id="qrImg" alt="支持二维码">
-      <div class="qr-empty" id="qrEmpty">
-        <div class="big">☕</div>
-        <b>暂未配置支持方式</b>
-        感谢使用，支持完全自愿<br>不影响任何功能
+
+    <div class="side-block">
+      <div class="side-head">
+        <h3>点击坐标</h3>
+        <span class="side-chip soft" id="pointChip">全部默认</span>
+      </div>
+      <div class="side-tip">单位是手机像素，点「取点」用最近一次点击的坐标填进去。</div>
+      <div class="pt-head"><span>事件 / 点位</span><span>X</span><span>Y</span><span></span></div>
+      <div class="pt-list" id="ptList"></div>
+      <div class="pt-add">
+        <input id="ptAddName" placeholder="新增点位名称" maxlength="24">
+        <button class="btn mini ghost" id="ptAddBtn" type="button">记下当前位置</button>
+      </div>
+      <div class="pt-actions">
+        <button class="btn mini" id="ptSave" type="button">保存坐标</button>
+        <button class="btn mini ghost" id="ptReset" type="button">恢复默认</button>
       </div>
     </div>
-    <div class="qr-hint" id="qrHint">微信 / 支付宝扫一扫，感谢支持</div>
-    <button class="btn support-continue" id="supportContinue" type="button">继续任务</button>
-  </div>
+  </aside>
 </div>
 
 <div class="modal" id="wdaModal" role="dialog" aria-modal="true" aria-labelledby="wdaTitle">
@@ -2095,6 +2679,9 @@ async function refresh(){
     const devsub = document.getElementById('devsub');
     if(s.device.connected){
       devtxt.textContent = (s.device.name || s.device.model) + '  ' + s.device.w + '×' + s.device.h;
+      if(s.device.w && s.device.h && (s.device.w !== devW || s.device.h !== devH)){
+        devW = s.device.w; devH = s.device.h; renderPoints();
+      }
       devsub.textContent = s.device.platform === 'ios'
         ? ('iPhone · iOS ' + (s.device.ios || '?')
            + ' · ' + (s.device.driver || (s.device.ready ? 'USB 直连' : 'USB'))
@@ -2120,7 +2707,10 @@ async function refresh(){
       ? '点开始后会自动打开 iOS 17–26 兼容向导'
       : '';
     document.getElementById('stopBtn').disabled = !s.running;
-    document.getElementById('pbadge').textContent = s.running ? '实时' : '预览';
+    // 画面徽标由播放器自己维护（连接中/实时/解码失败），这里别抢
+    if(!liveOn){
+      document.getElementById('pbadge').textContent = s.running ? '运行中' : '预览';
+    }
     document.getElementById('pbadge').className = 'badge' + (s.running ? ' live' : '');
     const runState = document.getElementById('runState');
     runState.textContent = s.running ? '运行中' : (s.device.connected ? '已连接' : '待机');
@@ -2129,13 +2719,17 @@ async function refresh(){
     document.getElementById('mute').checked = s.settings.mute;
     document.getElementById('skip').checked = s.settings.skip;
     document.getElementById('fastad').checked = s.settings.fast_ad;
+    if(typeof s.settings.page_ocr === 'boolean' && s.settings.page_ocr !== ocrOn){
+      applyOcrSwitch(s.settings.page_ocr, true);
+    }
 
     const v = s.vip;
+    window.__QS_STATUS = s;
     if(wasRunning === true && !s.running){
       if(manualStopPending){
         manualStopPending = false;
       }else if(v.cap > 0 && v.real_days >= v.cap){
-        openSupport('limit');
+        cfgMsg('免费听天数已达上限 ' + v.cap + ' 天，本次已自动停止', 'warn');
       }
     }
     const hasReading = v.real_days >= 0;
@@ -2189,7 +2783,7 @@ async function pullLog(){
 
 let frameBusy = false;
 async function pullFrame(){
-  if(frameBusy) return;
+  if(frameBusy || liveOn) return;
   if(!document.getElementById('devtxt').textContent.includes('×')) return;
   frameBusy = true;
   const img = document.getElementById('pimg');
@@ -2198,6 +2792,595 @@ async function pullFrame(){
                          document.getElementById('pempty').style.display='none'; frameBusy=false; };
   probe.onerror = () => { frameBusy = false; };
   probe.src = '/api/frame?t=' + Date.now();
+}
+
+/* ---------------- 实时视频（WebCodecs） ---------------- */
+const pcanvas = document.getElementById('pcanvas');
+const pctx = pcanvas.getContext('2d', {alpha:false, desynchronized:true});
+const tapdot = document.getElementById('tapdot');
+let liveOn = false, vdec = null, liveCfg = false, liveLastPts = 0;
+let liveFrames = 0, livePackets = 0, liveErrors = 0, liveCodec = '';
+let lastTap = null;
+let devW = 1200, devH = 2608;          // 手机真实分辨率，点击坐标按这个算
+let liveLat = 0, latShown = 0;
+
+function u8concat(a, b){
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0); out.set(b, a.length);
+  return out;
+}
+
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+/* 服务端已经转成 4 字节长度前缀，浏览器只负责喂解码器 */
+function drawVideoFrame(f){
+  const fw = f.displayWidth, fh = f.displayHeight;
+  if(pcanvas.width !== fw || pcanvas.height !== fh){
+    pcanvas.width = fw;
+    pcanvas.height = fh;
+  }
+  try{ pctx.drawImage(f, 0, 0, fw, fh); }catch(e){
+    setBadge('绘制失败');
+    return;
+  }
+  liveFrames++;
+  if(pcanvas.style.display !== 'block'){
+    pcanvas.style.display = 'block';
+    document.getElementById('pempty').style.display = 'none';
+    document.getElementById('pimg').style.display = 'none';
+  }
+  // 帧里带的 pts 是采集时刻的 epoch 毫秒，减一下就是端到端延迟
+  const pts = Math.round(f.timestamp / 1000) >>> 0;
+  if(pts){
+    const lat = ((Date.now() & 0xFFFFFFFF) - pts) >>> 0;
+    if(lat < 5000) liveLat = liveLat ? liveLat * 0.82 + lat * 0.18 : lat;
+  }
+  if(liveFrames === 1) setBadge('实时 ' + fw + '×' + fh);
+}
+
+function paintLatency(){
+  const el = document.getElementById('latChip');
+  if(!liveFrames || !liveLat){ el.textContent = '— ms'; el.className = 'lat-chip'; return; }
+  const ms = Math.round(liveLat);
+  el.textContent = ms + ' ms';
+  el.className = 'lat-chip' + (ms > 700 ? ' bad' : (ms > 350 ? ' warn' : ''));
+  latShown = ms;
+}
+setInterval(paintLatency, 500);
+
+function setBadge(text){
+  document.getElementById('pbadge').textContent = text;
+}
+
+function handleLivePacket(type, pts, data){
+  if(!vdec) return;
+  livePackets++;
+
+  if(type === 1){                              // avcC 参数集
+    if(!data || data.length < 7) return;
+    const hex = n => n.toString(16).toUpperCase().padStart(2, '0');
+    const codec = 'avc1.' + hex(data[1]) + hex(data[2]) + hex(data[3]);
+    if(liveCfg && codec === liveCodec) return;
+    try{
+      vdec.configure({codec: codec, description: data, optimizeForLatency: true});
+      liveCfg = true;
+      liveCodec = codec;
+    }catch(e){
+      setBadge('解码不支持 ' + codec);
+      console.warn('解码器配置失败', codec, e);
+    }
+    return;
+  }
+
+  if(!liveCfg) return;                         // 参数集还没到，先丢
+  const ts = Math.max(liveLastPts + 1, (pts >>> 0) * 1000);
+  liveLastPts = ts;
+  try{
+    vdec.decode(new EncodedVideoChunk({
+      type: type === 2 ? 'key' : 'delta', timestamp: ts, data: data
+    }));
+  }catch(e){
+    liveErrors++;
+    if(liveErrors === 1) console.warn('解码丢帧', e);
+    if(liveErrors > 30) setBadge('解码失败');
+  }
+}
+
+async function startLive(){
+  if(!window.VideoDecoder || !window.fetch || liveOn) return;
+  liveOn = true;
+  liveCfg = false; liveLastPts = 0; liveErrors = 0;
+  liveFrames = 0; livePackets = 0; liveCodec = ''; liveLat = 0;
+  setBadge('连接中');
+  vdec = new VideoDecoder({
+    output: f => { drawVideoFrame(f); f.close(); },
+    error: e => { setBadge('解码器异常'); console.warn('解码异常', e); }
+  });
+  try{
+    const resp = await fetch('/api/live', {cache: 'no-store'});
+    if(!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+    const reader = resp.body.getReader();
+    let buf = new Uint8Array(0);
+    while(liveOn){
+      const {value, done} = await reader.read();
+      if(done) break;
+      buf = u8concat(buf, value);
+      while(buf.length >= 9){
+        const type = buf[0];
+        const pts = ((buf[1]<<24) | (buf[2]<<16) | (buf[3]<<8) | buf[4]) >>> 0;
+        const size = ((buf[5]<<24) | (buf[6]<<16) | (buf[7]<<8) | buf[8]) >>> 0;
+        if(size > 8 * 1024 * 1024){ buf = new Uint8Array(0); break; }
+        if(buf.length < 9 + size) break;
+        handleLivePacket(type, pts, buf.slice(9, 9 + size));
+        buf = buf.slice(9 + size);
+      }
+    }
+  }catch(e){
+    console.warn('实时流断开', e);
+  }finally{
+    liveOn = false;
+    try{ if(vdec && vdec.state !== 'closed') vdec.close(); }catch(e){}
+    vdec = null;
+    if(liveFrames === 0) setBadge(liveCodec ? '解码无输出' : '预览');
+    setTimeout(() => { if(!liveOn) startLive(); }, 1500);
+  }
+}
+
+/* 画面 / 列表点击 → 手机真实点击 */
+async function tapAt(x, y, hold){
+  const info = document.getElementById('tapInfo');
+  try{
+    const r = await fetch('/api/tap', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({x: x, y: y, hold: hold || 0})
+    });
+    const d = await r.json();
+    if(!d.ok){
+      cfgMsg('点击没送达：' + (d.error || '未知原因'), 'error');
+      if(info) info.textContent = '点击失败：' + (d.error || '未知原因');
+    }else if(info){
+      info.textContent = (hold >= 300 ? '已长按 (' : '已点 (') + x + ', ' + y + ')';
+    }
+    return d;
+  }catch(e){
+    cfgMsg('点击没送达：' + (e.message || e), 'error');
+    if(info) info.textContent = '点击失败：' + (e.message || e);
+  }
+}
+
+/* 拖拽 → 手机滑动（上下刷视频、滚列表、切页） */
+async function swipeAt(x1, y1, x2, y2, duration){
+  const info = document.getElementById('tapInfo');
+  if(info) info.textContent = '滑动中 (' + x1 + ',' + y1 + ') → (' + x2 + ',' + y2 + ')';
+  try{
+    const r = await fetch('/api/swipe', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({x1: x1, y1: y1, x2: x2, y2: y2, duration: duration})
+    });
+    const d = await r.json();
+    if(!d.ok){
+      cfgMsg('滑动没送达：' + (d.error || '未知原因'), 'error');
+      if(info) info.textContent = '滑动失败：' + (d.error || '未知原因');
+    }else if(info){
+      info.textContent = '已滑动 (' + x1 + ',' + y1 + ') → (' + x2 + ',' + y2 + ')';
+    }
+    return d;
+  }catch(e){
+    cfgMsg('滑动没送达：' + (e.message || e), 'error');
+    if(info) info.textContent = '滑动失败：' + (e.message || e);
+  }
+}
+
+function flashTap(clientX, clientY, ratioX, ratioY){
+  const box = pcanvas.parentElement.getBoundingClientRect();
+  tapdot.style.left = (clientX - box.left) + 'px';
+  tapdot.style.top = (clientY - box.top) + 'px';
+  tapdot.classList.add('on');
+  clearTimeout(flashTap.t);
+  flashTap.t = setTimeout(() => tapdot.classList.remove('on'), 340);
+  lastTap = {x: ratioX, y: ratioY};
+}
+
+/* 按住拖动时圆点跟随（滑动轨迹的可视反馈） */
+function trailTo(clientX, clientY){
+  const box = pcanvas.parentElement.getBoundingClientRect();
+  tapdot.style.left = (clientX - box.left) + 'px';
+  tapdot.style.top = (clientY - box.top) + 'px';
+  tapdot.classList.add('on', 'drag');
+  clearTimeout(flashTap.t);
+}
+function trailOff(){ tapdot.classList.remove('drag'); }
+
+/* 鼠标/触屏统一按指针事件处理：
+   - 按下后位移 < 9px 且很快抬手 → 点击
+   - 按住 > 650ms 不动           → 长按（input swipe 原地停留）
+   - 拖动                         → 滑动（时长取实际拖动耗时） */
+let pdrag = null;
+const DRAG_PX = 9;
+
+function canvasRatio(ev){
+  const r = pcanvas.getBoundingClientRect();
+  if(!r.width || !r.height) return null;
+  return {r: r, rx: (ev.clientX - r.left) / r.width, ry: (ev.clientY - r.top) / r.height};
+}
+
+pcanvas.addEventListener('pointerdown', ev => {
+  const c = canvasRatio(ev);
+  if(!c) return;
+  if(ev.pointerType === 'mouse' && ev.button !== 0) return;
+  pdrag = {sx: ev.clientX, sy: ev.clientY, rx0: c.rx, ry0: c.ry,
+           t0: Date.now(), moved: false, id: ev.pointerId};
+  try { pcanvas.setPointerCapture(ev.pointerId); } catch(e) {}
+  trailTo(ev.clientX, ev.clientY);
+});
+
+pcanvas.addEventListener('pointermove', ev => {
+  if(!pdrag) return;
+  if(Math.hypot(ev.clientX - pdrag.sx, ev.clientY - pdrag.sy) > DRAG_PX) pdrag.moved = true;
+  if(pdrag.moved) trailTo(ev.clientX, ev.clientY);
+});
+
+pcanvas.addEventListener('pointerup', ev => {
+  if(!pdrag) return;
+  const d = pdrag; pdrag = null;
+  trailOff();
+  const c = canvasRatio(ev);
+  if(!c) return;
+  const dt = Date.now() - d.t0;
+  const rx1 = c.rx, ry1 = c.ry;
+  const x1 = Math.round(d.rx0 * devW), y1 = Math.round(d.ry0 * devH);
+  const x2 = Math.round(rx1 * devW), y2 = Math.round(ry1 * devH);
+  flashTap(ev.clientX, ev.clientY, rx1, ry1);
+  if(d.moved){
+    // 手机端 input swipe 用真实拖动耗时，手感才跟手；
+    // 太短会被当成点击，太长（慢拖）会被 clamp，避免一次滑动卡住 1 秒以上
+    swipeAt(x1, y1, x2, y2, Math.max(120, Math.min(900, dt)));
+  }else if(dt >= 650){
+    tapAt(x2, y2, dt);
+  }else{
+    tapAt(x2, y2, 0);
+  }
+});
+
+pcanvas.addEventListener('pointercancel', () => {
+  if(pdrag){ pdrag = null; trailOff(); }
+});
+
+/* ---------------- 页面按钮识别 ---------------- */
+var ocrSeq = -1, ocrBusy = false, ocrOn = true;
+
+function applyOcrSwitch(on, quiet){
+  ocrOn = !!on;
+  const box = document.getElementById('ocrBlock');
+  const chip = document.getElementById('ocrChip');
+  const tog = document.getElementById('ocrOn');
+  if(tog) tog.checked = ocrOn;
+  if(box) box.classList.toggle('off', !ocrOn);
+  if(!ocrOn){
+    if(chip) chip.textContent = '已关闭';
+    const list = document.getElementById('ocrList');
+    if(list) list.innerHTML = '<div class="ocr-empty">已关闭 · 打开右上角开关继续识别</div>';
+  }else if(!quiet && chip){
+    chip.textContent = '等待画面';
+  }
+}
+
+document.getElementById('ocrOn').addEventListener('change', async ev => {
+  const want = ev.target.checked;
+  applyOcrSwitch(want, true);
+  try{
+    const r = await fetch('/api/page_ocr', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({on: want})
+    });
+    const d = await r.json();
+    applyOcrSwitch(!!d.on);
+    if(!d.on) ocrSeq = -1;
+  }catch(e){
+    applyOcrSwitch(!want, true);
+    alert('开关没送达：' + (e.message || e));
+  }
+});
+
+async function pullOcr(){
+  if(!ocrOn) return;
+  if(ocrBusy) return;
+  ocrBusy = true;
+  try{
+    const d = await (await fetch('/api/ocr', {cache: 'no-store'})).json();
+    // 服务端也关了：同步 UI，别让面板显示过期内容
+    if(d.on === false){
+      if(ocrOn) applyOcrSwitch(false, true);
+      return;
+    }
+    if(!ocrOn) applyOcrSwitch(true, true);
+    const chip = document.getElementById('ocrChip');
+    if(d.seq === ocrSeq){ ocrBusy = false; return; }
+    ocrSeq = d.seq;
+    if(!d.items || !d.items.length){
+      chip.textContent = d.age != null && d.age > 3 ? '识别停滞' : '未识别到文字';
+      document.getElementById('ocrList').innerHTML =
+        '<div class="ocr-empty">' + (d.error ? esc(d.error) : '当前页面没有识别到按钮文字') + '</div>';
+      return;
+    }
+    // 跑任务时也照常刷列表（否则一边跑一边看面板会整段冻住）
+    chip.textContent = (d.running ? '任务中 · ' : '') + d.items.length + ' 个 · ' + (d.ms || 0) + 'ms';
+    renderOcr(d.items);
+  }catch(e){}finally{ ocrBusy = false; }
+}
+
+function renderOcr(items){
+  const box = document.getElementById('ocrList');
+  const frag = document.createDocumentFragment();
+  // 同一段文字只留一个，避免整屏重复
+  const seen = new Set();
+  let shown = 0;
+  for(const it of items){
+    const text = (it.text || '').trim();
+    if(!text || seen.has(text)) continue;
+    seen.add(text);
+    const row = document.createElement('div');
+    row.className = 'ocr-row';
+    row.title = text + '  (' + it.x + ', ' + it.y + ')';
+    row.innerHTML = '<span class="ocr-text"></span><span class="ocr-xy">' +
+                    it.x + ',' + it.y + '</span><button class="ocr-save" type="button">存</button>';
+    row.querySelector('.ocr-text').textContent = text;
+    row.onclick = ev => {
+      if(ev.target.classList.contains('ocr-save')) return;
+      tapAt(it.x, it.y);
+    };
+    row.querySelector('.ocr-save').onclick = ev => {
+      ev.stopPropagation();
+      customList.push({name: text.slice(0, 24), x: it.xr, y: it.yr});
+      renderPoints();
+      cfgMsg('已加入「' + text.slice(0, 12) + '」，记得点保存坐标', 'ok');
+    };
+    frag.appendChild(row);
+    if(++shown >= 60) break;
+  }
+  box.innerHTML = '';
+  if(shown) box.appendChild(frag);
+  else box.innerHTML = '<div class="ocr-empty">当前页面没有识别到按钮文字</div>';
+}
+
+/* ---------------- 点击记录 ---------------- */
+let clickSig = '';
+
+async function pullClicks(){
+  try{
+    const d = await (await fetch('/api/clicks', {cache: 'no-store'})).json();
+    const rows = d.items || [];
+    const sig = rows.length + ':' + (rows[0] ? rows[0].seq : 0);
+    document.getElementById('clickChip').textContent = (d.total || rows.length) + ' 次';
+    if(sig === clickSig) return;
+    clickSig = sig;
+    const box = document.getElementById('clickList');
+    if(!rows.length){
+      box.innerHTML = '<div class="ocr-empty">还没点过手机</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for(const it of rows.slice(0, 40)){
+      const row = document.createElement('div');
+      row.className = 'ocr-row';
+      row.title = (it.label || '') + '  (' + it.x + ', ' + it.y + ')';
+      row.innerHTML = '<span class="ocr-text"></span><span class="ocr-xy">' +
+                      it.x + ',' + it.y + '</span>' +
+                      '<button class="ocr-save" type="button" style="background:rgba(10,132,255,.14);color:#0a84ff">再点</button>';
+      row.querySelector('.ocr-text').textContent = it.time + ' ' + (it.target || it.label || '点击');
+      row.onclick = ev => {
+        if(ev.target.tagName === 'BUTTON') return;
+        tapAt(it.x, it.y);
+      };
+      row.querySelector('button').onclick = ev => { ev.stopPropagation(); tapAt(it.x, it.y); };
+      frag.appendChild(row);
+    }
+    box.innerHTML = '';
+    box.appendChild(frag);
+  }catch(e){}
+}
+
+/* ---------------- 点击坐标（可编辑 + 自定义点位） ---------------- */
+let ptRows = [];          // 后端返回的完整表
+let customList = [];       // [{name, x, y}]，比例坐标
+
+async function loadPoints(){
+  try{
+    const d = await (await fetch('/api/points')).json();
+    ptRows = d.points || [];
+    customList = ptRows.filter(p => p.extra).map(p => ({name: p.name, x: p.x, y: p.y}));
+    renderPoints();
+  }catch(e){}
+}
+
+function renderPoints(){
+  const box = document.getElementById('ptList');
+  const builtins = ptRows.filter(p => !p.extra);
+  const frag = document.createDocumentFragment();
+
+  const addRow = (key, name, desc, px, py, isExtra, extraIdx) => {
+    const row = document.createElement('div');
+    row.className = 'pt-row';
+    row.dataset.key = key;
+    row.dataset.extra = isExtra ? '1' : '0';
+    row.innerHTML =
+      '<div class="pt-info">' +
+        '<span class="pt-label"></span>' +
+        (desc ? '<span class="pt-desc"></span>' : '') +
+      '</div>' +
+      '<div class="pt-ctrl">' +
+        '<input class="px" type="number" step="1" min="0" placeholder="X" title="X 像素">' +
+        '<input class="py" type="number" step="1" min="0" placeholder="Y" title="Y 像素">' +
+        '<button class="pt-pick" type="button">' + (isExtra ? '删' : '取点') + '</button>' +
+      '</div>';
+    row.querySelector('.pt-label').textContent = name;
+    if(desc) row.querySelector('.pt-desc').textContent = desc;
+    if(isExtra) row.querySelector('.pt-pick').classList.add('del');
+    row.querySelector('.px').value = px;
+    row.querySelector('.py').value = py;
+    row.querySelector('.pt-pick').onclick = () => {
+      if(isExtra){
+        customList.splice(extraIdx, 1);
+        renderPoints();
+        return;
+      }
+      if(!lastTap){ cfgMsg('先在画面上点一下，再点「取点」', 'warn'); return; }
+      row.querySelector('.px').value = Math.round(lastTap.x * devW);
+      row.querySelector('.py').value = Math.round(lastTap.y * devH);
+      cfgMsg('已取点，记得保存', 'ok');
+    };
+    frag.appendChild(row);
+    return row;
+  };
+
+  for(const p of builtins){
+    addRow(p.key, p.name, p.desc, Math.round(p.x * devW), Math.round(p.y * devH), false, -1);
+  }
+  customList.forEach((c, i) => {
+    addRow('custom', c.name, '自定义', Math.round(c.x * devW), Math.round(c.y * devH), true, i);
+  });
+  box.innerHTML = '';
+  box.appendChild(frag);
+
+  const customized = ptRows.filter(p => p.custom).length;
+  document.getElementById('pointChip').textContent =
+    customized || customList.length ? ((customized + customList.length) + ' 项自定义') : '全部默认';
+}
+
+document.getElementById('ptSave').onclick = async () => {
+  const points = {};
+  const customs = [];
+  document.querySelectorAll('#ptList .pt-row').forEach(row => {
+    const x = parseFloat(row.querySelector('.px').value);
+    const y = parseFloat(row.querySelector('.py').value);
+    if(!isFinite(x) || !isFinite(y)) return;
+    const isExtra = row.dataset.extra === '1';
+    if(isExtra){
+      const name = row.querySelector('.pt-name').firstChild.textContent;
+      customs.push({name: name, x: +(x / devW).toFixed(4), y: +(y / devH).toFixed(4)});
+    }else{
+      points[row.dataset.key] = {x: +(x / devW).toFixed(4), y: +(y / devH).toFixed(4)};
+    }
+  });
+  try{
+    const d = await (await fetch('/api/points', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({points: points, custom: customs})
+    })).json();
+    if(d.ok){
+      ptRows = d.points || [];
+      customList = ptRows.filter(p => p.extra).map(p => ({name: p.name, x: p.x, y: p.y}));
+      renderPoints();
+      cfgMsg('坐标已保存', 'ok');
+    }else{
+      cfgMsg('保存失败：' + (d.error || ''), 'error');
+    }
+  }catch(e){ cfgMsg('保存失败：' + (e.message || e), 'error'); }
+};
+
+document.getElementById('ptReset').onclick = async () => {
+  try{
+    const d = await (await fetch('/api/points', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({reset: true})
+    })).json();
+    if(d.ok){
+      ptRows = d.points || [];
+      customList = [];
+      renderPoints();
+      cfgMsg('已恢复默认坐标', 'ok');
+    }
+  }catch(e){}
+};
+
+document.getElementById('ptAddBtn').onclick = () => {
+  const input = document.getElementById('ptAddName');
+  const name = (input.value || '').trim();
+  if(!name){ cfgMsg('先给点位起个名字', 'warn'); return; }
+  if(!lastTap){ cfgMsg('先在画面上点一下，或在按钮列表里点「存」', 'warn'); return; }
+  customList.push({name: name.slice(0, 24), x: lastTap.x, y: lastTap.y});
+  input.value = '';
+  renderPoints();
+  cfgMsg('已加入「' + name.slice(0, 12) + '」，记得保存坐标', 'ok');
+};
+
+/* ---------------- 无线调试 ---------------- */
+let wifiBusy = false;
+
+async function pullWifi(){
+  if(wifiBusy) return;
+  try{
+    const d = await (await fetch('/api/wifi', {cache:'no-store'})).json();
+    const chip = document.getElementById('wifiChip');
+    const ipEl = document.getElementById('wifiIp');
+    if(d.ip && !ipEl.value) ipEl.value = d.ip;
+    if(d.connected){
+      chip.textContent = '已连接 ' + d.wifi[0];
+      chip.classList.add('on');
+    }else if(d.usb && d.usb.length){
+      chip.textContent = 'USB 已连';
+      chip.classList.remove('on');
+    }else{
+      chip.textContent = '未连接';
+      chip.classList.remove('on');
+    }
+  }catch(e){}
+}
+
+function wifiMsg(text, type){
+  const el = document.getElementById('wifiMsg');
+  el.textContent = text;
+  el.className = 'wifi-tip' + (type ? ' ' + type : '');
+}
+
+async function wifiDo(action){
+  if(wifiBusy) return;
+  wifiBusy = true;
+  const ip = document.getElementById('wifiIp').value.trim();
+  const port = parseInt(document.getElementById('wifiPort').value || '5555', 10);
+  wifiMsg(action === 'tcpip' ? '正在切到无线模式，约 2 秒…' : '正在连接…');
+  try{
+    const r = await fetch('/api/wifi', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action: action, ip: ip, port: port})
+    });
+    const d = await r.json();
+    if(d.ok){
+      wifiMsg(d.message || '完成', 'ok');
+      if(d.ip) document.getElementById('wifiIp').value = d.ip;
+    }else{
+      wifiMsg('失败：' + (d.error || d.message || '未知原因'), 'error');
+    }
+  }catch(e){
+    wifiMsg('失败：' + (e.message || e), 'error');
+  }finally{
+    wifiBusy = false;
+    pullWifi();
+  }
+}
+
+document.getElementById('wifiStart').onclick = () => wifiDo('tcpip');
+document.getElementById('wifiConnect').onclick = () => wifiDo('connect');
+document.getElementById('wifiDrop').onclick = () => wifiDo('disconnect');
+
+async function bootLive(){
+  loadPoints();
+  // 页面可能比视频流先就绪，所以这里等流起来再接入，最多等 60 秒
+  for(let i = 0; i < 40; i++){
+    try{
+      const st = await (await fetch('/api/stream', {cache: 'no-store'})).json();
+      // 注意：/api/stream 的 size 是推流尺寸（手机端缩过的），坐标一律用 /api/status
+      // 里的 device.w/h（手机真实分辨率），别拿这里覆盖 devW/devH
+      if(st && st.ok){ startLive(); break; }
+      if(st && st.state === 'off'){ setBadge('实时流未启动'); }
+    }catch(e){}
+    await new Promise(r => setTimeout(r, 1500));
+  }
+  pullOcr();
+  pullClicks();
 }
 
 const previewCard = document.getElementById('previewCard');
@@ -2218,7 +3401,7 @@ document.getElementById('startBtn').onclick = async () => {
       openWda();
       startWdaPolling();
     }else if(d && d.running){
-      openSupport('start');
+      // 点了开始直接跑，不弹任何模态框
     }else{
       cfgMsg('任务未启动：请先连接并读取手机', 'error');
     }
@@ -2231,7 +3414,6 @@ document.getElementById('stopBtn').onclick = async () => {
     manualStopPending = true;
     await j('/api/stop', {method:'POST'});
     await refresh();
-    openSupport('stop');
   }catch(e){
     manualStopPending = false;
     cfgMsg(e.message || '停止失败', 'error');
@@ -2251,11 +3433,15 @@ function pushVip(){
 }
 ['inStart','inPer','inCap'].forEach(id => document.getElementById(id).onchange = pushVip);
 
-refresh(); pullLog(); pullFrame();
+refresh(); pullLog(); pullFrame(); bootLive();
 setInterval(refresh, 800);
 setInterval(pullLog, 400);
 setInterval(pullFrame, 900);
 setInterval(pollWda, 1200);
+setInterval(pullOcr, 700);
+setInterval(pullClicks, 1000);
+setInterval(pullWifi, 3000);
+pullWifi();
 /* ================= 机型参数 ================= */
 function setPlatformUI(platform){
   currentPlatform = platform === 'ios' ? 'ios' : 'android';
@@ -2633,8 +3819,6 @@ function openWda(){
     cfgMsg('这台 iPhone 使用 iOS 27+ 免签直连，不需要安装 WDA', 'ok');
     return;
   }
-  const support = document.getElementById('supportModal');
-  if(support && support.classList.contains('show')) closeSupport();
   wdaModal.classList.add('show');
   document.body.style.overflow = 'hidden';
   renderWdaModal(wdaStatus);
@@ -2643,9 +3827,7 @@ function openWda(){
 
 function closeWda(){
   wdaModal.classList.remove('show');
-  const support = document.getElementById('supportModal');
-  if(!support || !support.classList.contains('show'))
-    document.body.style.overflow = '';
+  document.body.style.overflow = '';
 }
 
 function pollWda(){
@@ -2709,121 +3891,43 @@ wdaModal.addEventListener('click', e => {
   if(e.target === wdaModal) closeWda();
 });
 /* ================= 旧版 iPhone WDA 结束 ================= */
-/* ================= 支持 ================= */
-const supportModal = document.getElementById('supportModal');
-const qrStage = document.getElementById('qrStage');
-const qrImg = document.getElementById('qrImg');
-const qrEmpty = document.getElementById('qrEmpty');
-const qrHint = document.getElementById('qrHint');
-let rewardKind = 'wechat';
-let rewardSlots = {wechat:{exists:false,version:0}, alipay:{exists:false,version:0}};
-
-function setRewardHint(text, level){
-  qrHint.textContent = text || '';
-  qrHint.className = 'qr-hint' + (level ? ' ' + level : '');
+/* ================= 运行概览 ================= */
+let ovStartedAt = 0;
+function ovFmt(sec){
+  sec = Math.max(0, Math.floor(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
 }
-
-function renderReward(){
-  const slot = rewardSlots[rewardKind] || {exists:false, version:0};
-  if(slot.exists){
-    qrImg.onload = () => {
-      qrImg.style.display = 'block';
-      qrEmpty.style.display = 'none';
-      qrStage.classList.add('hasimg');
-    };
-    qrImg.onerror = () => {
-      qrImg.style.display = 'none';
-      qrEmpty.style.display = 'block';
-      qrStage.classList.remove('hasimg');
-    };
-    qrImg.src = '/api/support/qr?type=' + rewardKind + '&v=' + slot.version + '&t=' + Date.now();
-  }else{
-    qrImg.removeAttribute('src');
-    qrImg.style.display = 'none';
-    qrEmpty.style.display = 'block';
-    qrStage.classList.remove('hasimg');
+function tickOverview(){
+  const st = window.__QS_STATUS || {running:false, clicks:0, rounds:0, vip:{}};
+  const chip = document.getElementById('ovChip');
+  const t = document.getElementById('ovTime');
+  const rate = document.getElementById('ovRate');
+  const left = document.getElementById('ovLeft');
+  const ovbar = document.getElementById('ovbar');
+  const tip = document.getElementById('ovTip');
+  if(!chip || !t) return;
+  const running = !!st.running;
+  if(running && !ovStartedAt) ovStartedAt = Date.now();
+  if(!running) ovStartedAt = 0;
+  const sec = ovStartedAt ? (Date.now() - ovStartedAt) / 1000 : 0;
+  chip.textContent = running ? '运行中' : '待机';
+  chip.classList.toggle('run', running);
+  t.textContent = ovFmt(sec);
+  if(rate){
+    const mins = sec / 60;
+    rate.textContent = (running && mins >= 0.5) ? (st.rounds / mins).toFixed(1) : '—';
   }
+  const cap = +((st.vip && st.vip.cap) || 30) || 30;
+  const est = +((st.vip && st.vip.estimate) || 0) || 0;
+  if(left) left.textContent = Math.max(0, cap - est) + ' 天';
+  if(ovbar) ovbar.style.width = Math.min(100, Math.round(est / cap * 100)) + '%';
+  if(tip) tip.textContent = running
+    ? '已点击 ' + (st.clicks || 0) + ' 次 · 完成 ' + (st.rounds || 0) + ' 轮 · 预计新增 ' + est + ' 天'
+    : '开始后显示实时进度与预估';
 }
-
-async function loadReward(){
-  try{
-    const d = await j('/api/support');
-    if(d && d.slots) rewardSlots = d.slots;
-    renderReward();
-  }catch(e){
-    setRewardHint('读取支持状态失败：' + (e.message || '未知错误'), 'error');
-  }
-}
-
-const supportModes = {
-  start: {
-    eyebrow: '任务已开始运行',
-    accent: true,
-    copy: '任务已经在后台开始运行，可以继续做别的事了。<br><b>支持完全自愿，所有功能都不受影响。</b><br>如果它帮到了你，欢迎支持项目继续更新。',
-    action: '继续任务'
-  },
-  stop: {
-    eyebrow: '任务已停止',
-    accent: false,
-    copy: '任务已经停止，广告不会再自动点击。<br><b>支持完全自愿，不影响之后继续使用。</b><br>如果它帮你省下了时间，欢迎支持项目继续更新。',
-    action: '关闭'
-  },
-  limit: {
-    eyebrow: '已达到免费听上限',
-    accent: true,
-    copy: '免费听天数已经达到你设置的上限，本次挂机已自动停止。<br><b>支持完全自愿，所有功能永久免费。</b><br>如果它帮你省下了时间，欢迎支持项目继续更新。',
-    action: '完成'
-  },
-  about: {
-    eyebrow: '关于本项目',
-    accent: false,
-    copy: '一个免费、无广告、纯本地运行的汽水音乐自动化工具。<br><b>所有功能永久免费。</b><br>如果它每天帮你省下几分钟，欢迎支持项目。',
-    action: '关闭'
-  }
-};
-
-function openSupport(mode){
-  const cfg = supportModes[mode] || supportModes.about;
-  supportModal.classList.add('show');
-  document.body.style.overflow = 'hidden';
-  const eyebrow = document.getElementById('supportEyebrow');
-  eyebrow.textContent = cfg.eyebrow;
-  eyebrow.className = 'support-eyebrow' + (cfg.accent ? ' run' : '');
-  document.getElementById('supportCopy').innerHTML = cfg.copy;
-  document.getElementById('supportContinue').textContent = cfg.action;
-  setRewardHint('微信 / 支付宝扫一扫，感谢支持');
-  loadReward();
-}
-function closeSupport(){
-  supportModal.classList.remove('show');
-  if(!wdaModal.classList.contains('show'))
-    document.body.style.overflow = '';
-}
-document.getElementById('supportBtn').onclick = () => openSupport('about');
-document.getElementById('supportContinue').onclick = closeSupport;
-document.getElementById('supportClose').onclick = closeSupport;
-supportModal.addEventListener('click', e => { if(e.target === supportModal) closeSupport(); });
-document.addEventListener('keydown', e => {
-  if(e.key !== 'Escape') return;
-  if(wdaModal.classList.contains('show')) closeWda();
-  else if(supportModal.classList.contains('show')) closeSupport();
-  else if(previewCard.classList.contains('zoomed')) setPreviewZoom(false);
-});
-
-document.getElementById('payTabs').addEventListener('click', e => {
-  const btn = e.target.closest('.pay-tab');
-  if(!btn) return;
-  rewardKind = btn.dataset.kind === 'alipay' ? 'alipay' : 'wechat';
-  document.querySelectorAll('.pay-tab').forEach(b => {
-    const on = b.dataset.kind === rewardKind;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-  });
-  setRewardHint((rewardKind === 'wechat' ? '微信' : '支付宝') + '扫一扫，感谢支持');
-  renderReward();
-});
-
-/* ================= 支持结束 ================= */
+setInterval(tickOverview, 1000);
+/* ================= 运行概览结束 ================= */
 /* ================= 明暗主题 ================= */
 function applyTheme(t){
   document.body.classList.toggle('dark', t === 'dark');
@@ -2846,6 +3950,7 @@ applyTheme(savedTheme);
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True   # 点击是毫秒级小包，别让 Nagle 攒包
 
     def log_message(self, *a):
         pass
@@ -2863,17 +3968,67 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _serve_live(self):
+        """按 chunked 推 H.264：每帧是 [1字节类型][4字节pts ms][4字节长度][数据]。
+
+        浏览器用 fetch 的 ReadableStream 逐帧读出来，喂给 WebCodecs 解码，
+        所以不需要转码/封装 mp4，延迟就是一个编码帧。
+        """
+        stream = S.stream
+        if stream is None:
+            return self._send(503, json.dumps(
+                {"ok": False, "error": S.stream_error or "视频流未启动"}, ensure_ascii=False))
+        if not stream.alive():
+            return self._send(503, json.dumps(
+                {"ok": False, "error": stream.state().get("error") or "视频流未就绪"},
+                ensure_ascii=False))
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        def write_chunk(data):
+            self.wfile.write(b"%x\r\n" % len(data))
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+        sub = stream.subscribe()
+        idle = 0
+        try:
+            while not S.stop_flag.is_set():
+                try:
+                    payload = sub.get(timeout=1.2)
+                except queue.Empty:
+                    idle += 1
+                    # 连 10 秒没有数据，说明这条连接已经被顶掉或者浏览器走了
+                    if idle >= 8:
+                        break
+                    continue
+                idle = 0
+                write_chunk(payload)
+                if not stream.alive():
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        except Exception as exc:
+            S.log("实时画面中断：%s: %s" % (type(exc).__name__, exc), "warn")
+        finally:
+            stream.unsubscribe(sub)
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             return self._send(200, PAGE, "text/html; charset=utf-8")
-        if path == "/avatar.webp":
-            try:
-                with open(AVATAR_PATH, "rb") as f:
-                    return self._send(200, f.read(), "image/webp")
-            except OSError:
-                return self._send(404, b"", "image/webp")
-
         if path == "/api/status":
             if not S.running and time.time() - S.device_ts > 2.0:
                 detect_device()
@@ -2887,7 +4042,8 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": {"mute": bool(q.MUTE_ON_START),
                              "skip": bool(q.ENABLE_SKIP),
                              "fast_ad": bool(q.AD_FAST_MODE),
-                             "ocr_width": q.OCR_MAX_WIDTH},
+                             "ocr_width": q.OCR_MAX_WIDTH,
+                             "page_ocr": bool(S.page_ocr_on)},
                 "vip": {"days": vip_days(), "total": int(S.vip["total"]),
                         "per": int(S.vip["per"]), "cap": int(S.vip["cap"]),
                         "start_days": int(S.vip["start_days"]),
@@ -2929,6 +4085,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, S.frame, "image/jpeg")
             return self._send(204, b"", "image/jpeg")
 
+        if path == "/api/stream":
+            return self._send(200, json.dumps(stream_status(), ensure_ascii=False))
+
+        if path == "/api/live":
+            return self._serve_live()
+
+        if path == "/api/ocr":
+            snap = dict(S.page_ocr)
+            snap["ok"] = bool(snap.get("items")) or not snap.get("error")
+            snap["seq"] = S.page_ocr_seq
+            snap["age"] = round(time.time() - snap.get("ts", 0), 2) if snap.get("ts") else None
+            snap["running"] = S.running
+            snap["on"] = S.page_ocr_on
+            if not S.page_ocr_on:
+                snap["items"] = []
+                snap["off"] = True
+            return self._send(200, json.dumps(snap, ensure_ascii=False))
+
+        if path == "/api/page_ocr":
+            # 页面按钮识别的总开关：body {"on": false} 关掉（前端用 POST，见 do_POST）
+            return self._send(200, json.dumps({"ok": True, "on": S.page_ocr_on},
+                                              ensure_ascii=False))
+
+        if path == "/api/wifi":
+            try:
+                info = wifi_info()
+            except Exception as exc:
+                info = {"ok": False, "error": str(exc)[:120]}
+            return self._send(200, json.dumps(info, ensure_ascii=False))
+
+        if path == "/api/clicks":
+            items = q.click_history()
+            return self._send(200, json.dumps(
+                {"ok": True, "total": getattr(q, "click_seq", len(items)), "items": items},
+                ensure_ascii=False))
+
+        if path == "/api/points":
+            return self._send(200, json.dumps(
+                {"ok": True, "points": q.points_table()}, ensure_ascii=False))
+
         if path == "/api/wda/status":
             deep = "deep=1" in self.path
             status = WDA.status(device=dict(S.device or {}), deep=deep)
@@ -2944,23 +4140,6 @@ class Handler(BaseHTTPRequestHandler):
             total, items = WDA.snapshot_logs(since)
             return self._send(200, json.dumps({"total": total, "items": items},
                                               ensure_ascii=False))
-
-        if path == "/api/support":
-            return self._send(200, json.dumps({"ok": True, "slots": support_meta()},
-                                              ensure_ascii=False))
-
-        if path == "/api/support/qr":
-            params = parse_qs(urlparse(self.path).query)
-            kind = (params.get("type") or [""])[0]
-            if kind not in SUPPORT_KINDS:
-                return self._send(404, json.dumps({"ok": False, "error": "未知类型"},
-                                                  ensure_ascii=False))
-            body, ctype, err = read_support_blob(kind)
-            if not body:
-                code = 404 if err == "暂未配置支持方式" else 500
-                return self._send(code, json.dumps({"ok": False, "error": err},
-                                                   ensure_ascii=False))
-            return self._send(200, body, ctype or "application/octet-stream")
 
         return self._send(404, json.dumps({"ok": False}))
 
@@ -2980,6 +4159,110 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stop":
             stop_run()
             return self._send(200, json.dumps({"ok": True}))
+
+        if path == "/api/page_ocr":
+            # 页面按钮识别总开关：关掉后 page_ocr_loop 完全不截图、不跑 OCR
+            if "on" in data:
+                want = bool(data.get("on"))
+                if want != S.page_ocr_on:
+                    S.page_ocr_on = want
+                    if not want:
+                        S.page_ocr = dict(S.page_ocr, items=[], error="")
+                        S.page_ocr_seq += 1
+                        S.log("页面按钮识别：已关闭（不再截图跑 OCR，点画面更跟手）", "warn")
+                    else:
+                        S.log("页面按钮识别：已开启", "ok")
+            return self._send(200, json.dumps({"ok": True, "on": S.page_ocr_on},
+                                              ensure_ascii=False))
+
+        if path == "/api/wifi":
+            try:
+                res = wifi_action(str(data.get("action") or ""),
+                                  str(data.get("ip") or ""),
+                                  int(data.get("port") or WIFI_PORT_DEFAULT))
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)[:120]}
+            return self._send(200 if res.get("ok") else 400,
+                              json.dumps(res, ensure_ascii=False))
+
+        if path == "/api/tap":
+            try:
+                x = int(round(float(data.get("x"))))
+                y = int(round(float(data.get("y"))))
+            except Exception:
+                return self._send(400, json.dumps({"ok": False, "error": "坐标无效"},
+                                                  ensure_ascii=False))
+            w, h = q.screen_size()
+            if not (0 <= x <= w and 0 <= y <= h):
+                return self._send(400, json.dumps(
+                    {"ok": False, "error": "坐标超出屏幕 %dx%d" % (w, h)}, ensure_ascii=False))
+            try:
+                hold = int(round(float(data.get("hold") or 0)))
+            except Exception:
+                hold = 0
+            if hold >= 300:
+                # 长按：原地停留，等价 input swipe x y x y 时长
+                ok = q.swipe_device(x, y, x, y, max(300, min(2500, hold)))
+            else:
+                ok = q.tap_device(x, y)
+            if ok:
+                q.note_click(x, y, "控制台长按" if hold >= 300 else "控制台点击", "", "画面")
+            S.log("鼠标%s → (%d, %d)" % ("长按" if hold >= 300 else "点击", x, y), "ok")
+            return self._send(200, json.dumps({"ok": bool(ok), "x": x, "y": y}))
+
+        if path == "/api/swipe":
+            try:
+                x1 = int(round(float(data.get("x1"))))
+                y1 = int(round(float(data.get("y1"))))
+                x2 = int(round(float(data.get("x2"))))
+                y2 = int(round(float(data.get("y2"))))
+                dur = int(round(float(data.get("duration") or 240)))
+            except Exception:
+                return self._send(400, json.dumps({"ok": False, "error": "坐标无效"},
+                                                  ensure_ascii=False))
+            w, h = q.screen_size()
+            x1 = max(0, min(w, x1)); x2 = max(0, min(w, x2))
+            y1 = max(0, min(h, y1)); y2 = max(0, min(h, y2))
+            dur = max(80, min(2000, dur))
+            ok = q.swipe_device(x1, y1, x2, y2, dur)
+            if ok:
+                q.note_click(x2, y2, "控制台滑动",
+                             "%d,%d → %d,%d" % (x1, y1, x2, y2), "画面")
+            S.log("鼠标滑动 → (%d,%d) → (%d,%d) %dms" % (x1, y1, x2, y2, dur), "ok")
+            return self._send(200, json.dumps({"ok": bool(ok)}))
+
+        if path == "/api/points":
+            try:
+                if data.get("reset"):
+                    try:
+                        os.remove(q.CLICK_POINTS_PATH)
+                    except FileNotFoundError:
+                        pass
+                    q.load_click_points()
+                    S.log("点击坐标已恢复默认", "dim")
+                elif "points" in data or "custom" in data:
+                    payload = dict(data.get("points") or {})
+                    payload["custom"] = data.get("custom") or []
+                    q.save_click_points(payload)
+                    S.log("点击坐标已保存：内置 %d 项 · 自定义 %d 项"
+                          % (len(data.get("points") or {}), len(data.get("custom") or [])), "ok")
+            except Exception as exc:
+                return self._send(400, json.dumps({"ok": False, "error": str(exc)},
+                                                  ensure_ascii=False))
+            return self._send(200, json.dumps({"ok": True, "points": q.points_table()},
+                                              ensure_ascii=False))
+
+        if path == "/api/stream":
+            # 手动重连：设备拔插后不用重启整个控制台
+            try:
+                if S.stream is not None:
+                    S.stream.stop()
+                    S.stream = None
+                    q.set_device_stream(None)
+                start_stream()
+            except Exception as exc:
+                S.log("重启视频流失败：%s" % exc, "warn")
+            return self._send(200, json.dumps(stream_status(), ensure_ascii=False))
 
         if path == "/api/wda/action":
             action = str(data.get("action") or "").strip().lower()
@@ -3113,6 +4396,9 @@ def main():
     threading.Thread(target=ocr_prewarm_worker, daemon=True).start()
     threading.Thread(target=days_bootstrap_worker, daemon=True).start()
 
+    if q.PLATFORM == "android" and S.device.get("connected"):
+        start_stream()
+
     port = PORT
     for p in range(PORT, PORT + 12):
         try:
@@ -3127,6 +4413,17 @@ def main():
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
+
+    # 预热：screen_size 走一次 adb（首次约 90ms），提前跑掉它，
+    # 否则「第一次点画面」会明显比后面几次慢。
+    def _warm_tap():
+        try:
+            q.screen_size()
+            q.adb(["shell", "true"])
+        except Exception:
+            pass
+    threading.Thread(target=_warm_tap, daemon=True).start()
+
     print(f"\n  控制台已就绪 -> {url}")
     print("  关闭这个窗口即退出\n")
     try:
@@ -3140,6 +4437,11 @@ def main():
         print("\n已退出")
     finally:
         S.stop_flag.set()
+        if S.stream is not None:
+            try:
+                S.stream.stop()
+            except Exception:
+                pass
         srv.server_close()
 
 

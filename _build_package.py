@@ -20,7 +20,7 @@ SRC = Path(__file__).resolve().parent
 DIST = SRC / "dist" / "汽水音乐自动化"
 PYTHON = DIST / "python" / "python.exe"
 ADB = DIST / "platform-tools" / "adb.exe"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.6.0"
 ZIP = SRC / "dist" / f"qishui-music-automation-v{APP_VERSION}-portable.zip"
 SUPPORT_SRC = SRC / "private" / "support"
 SUPPORT_DIST = DIST / "support"
@@ -121,11 +121,8 @@ README = """汽水音乐自动脚本·便携版使用说明
 
 【使用许可】
   仅限个人学习、研究与非商业使用。
-  转载或二次分发必须保留作者标识、项目名称和原仓库链接。
+  转载或二次分发请保留项目名称与来源说明。
   完整条款见包内 LICENSE 文件。
-
-作者：guyue1337
-GitHub：https://github.com/guyue1337
 """
 
 BAT_MAIN = """@echo off
@@ -324,8 +321,8 @@ def check_runtime() -> None:
 
 
 def copy_sources() -> None:
-    for name in ("qishui_gui.py", "qishui_auto.py", "ios_core.py",
-                 "ios_wda.py", "wda_runner.py", "launcher.py",
+    for name in ("qishui_gui.py", "qishui_auto.py", "qishui_stream.py",
+                 "ios_core.py", "ios_wda.py", "wda_runner.py", "launcher.py",
                  "requirements.txt", "LICENSE", "CHANGELOG.md",
                  "THIRD_PARTY_NOTICES.md"):
         src = SRC / name
@@ -337,9 +334,21 @@ def copy_sources() -> None:
 
 def copy_assets() -> None:
     src = SRC / "assets"
-    if not src.is_dir() or not (src / "avatar.webp").exists():
-        fail("缺少 assets/avatar.webp")
-    copy_tree(src, DIST / "assets", ignore=shutil.ignore_patterns("ios-signing-guide.webp"))
+    if not src.is_dir():
+        fail("缺少 assets 目录")
+    copy_tree(src, DIST / "assets", ignore=shutil.ignore_patterns("avatar.webp", "ios-signing-guide.webp"))
+
+
+def copy_tools() -> None:
+    """实时画面要用 scrcpy-server 的 jar，便携版必须带上。"""
+    src = SRC / "tools"
+    dst = DIST / "tools"
+    jar = src / "scrcpy-server-v4.0.jar"
+    if not jar.is_file():
+        fail("缺少 tools/scrcpy-server-v4.0.jar")
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(jar, dst / jar.name)
+    log(f"copy  tools/{jar.name}")
 
 
 def _support_manifest_body(files: dict[str, str], version: int) -> bytes:
@@ -586,6 +595,7 @@ def main() -> None:
     check_runtime()
     copy_sources()
     copy_assets()
+    copy_tools()
     copy_support()
     add_vc_runtime()
     prepare_drivers()

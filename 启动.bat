@@ -11,17 +11,22 @@ echo   汽水音乐自动看广告
 echo ========================================
 echo.
 
-where python >nul 2>&1
-if errorlevel 1 (
-    where py >nul 2>&1
-    if errorlevel 1 (
-        echo [错误] 未找到 Python，请先安装 Python 3.10+ 并勾选 Add to PATH
-        pause
-        exit /b 1
-    )
-    set "PY=py -3"
+rem 优先用本目录自带的 .venv（依赖已装好），没有再退回系统 Python
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY=%~dp0.venv\Scripts\python.exe"
 ) else (
-    set "PY=python"
+    where python >nul 2>&1
+    if errorlevel 1 (
+        where py >nul 2>&1
+        if errorlevel 1 (
+            echo [错误] 未找到 Python，请先安装 Python 3.10+ 并勾选 Add to PATH
+            pause
+            exit /b 1
+        )
+        set "PY=py -3"
+    ) else (
+        set "PY=python"
+    )
 )
 
 where adb >nul 2>&1

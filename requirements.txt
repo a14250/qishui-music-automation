@@ -5,3 +5,5 @@ numpy>=1.24
 rapidocr-onnxruntime>=1.3
 cryptography>=42
 pymobiledevice3>=11.63,<12
+# 实时视频流：scrcpy 的 H.264 解码（画中画预览 + 识别取帧都靠它）
+av>=14

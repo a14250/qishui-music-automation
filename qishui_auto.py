@@ -16,8 +16,10 @@ import json
 import os
 import re
 import shutil
+import collections
 import subprocess
 import sys
+import threading
 import time
 import base64
 import urllib.error
@@ -42,17 +44,28 @@ CLOSE_TARGETS = ["坚持退出", "退出不看了", "领取成功"]
 
 # 跳过目标（仅当广告本身允许跳过时才会出现）
 SKIP_TARGETS = ["跳过广告", "跳过", "关闭广告"]
+# 广告池空了会弹「当前无新视频」，识别到就点它的叉，不要干等
+EMPTY_VIDEO_KEYWORDS = ["当前无新视频", "暂无新视频", "没有新视频", "无新视频"]
+# 这个提示浮在广告页中间，真正能关掉的是广告页右上角那个 X 图标（纯图标，OCR 认不出来）
+EMPTY_VIDEO_CLOSE_ROI = (0.70, 0.00, 1.00, 0.12)
+EMPTY_VIDEO_CLOSE_FALLBACK = (0.920, 0.037)
 ENABLE_SKIP = True          # 提前点“跳过”有可能拿不到奖励，视情况关掉
 AD_FAST_MODE = True         # 广告极速：优先识别跳过，播放期间只扫必要区域
 AD_FAST_FALLBACK_EVERY = 4  # 极速模式下每几轮补扫一次底部/免费听区域，防止卡住
 
 USE_UIAUTOMATOR = False     # True / False / "auto"。默认关：它看不到弹窗等覆盖层，会抢占 OCR
+RAW_CAPTURE = os.environ.get("QISHUI_RAW", "1") != "0"
+PREFETCH = os.environ.get("QISHUI_PREFETCH", "1") != "0"   # 后台预抓帧流水线
+                            # 截图走 screencap 原始帧（比 PNG 少一次设备端压缩，实测快 25%~30%）
+                            # 想退回 PNG：设环境变量 QISHUI_RAW=0
 OCR_SCORE = 0.5             # OCR 置信度下限
 FUZZY = True                # 允许轻微识别误差
 POLL_INTERVAL = 0.1         # 每轮间隔（截图+OCR 本身约 0.8~1.5s）
 OCR_FALLBACK_INTERVAL = 2.5 # 保留：uiautomator 兜底时的最小间隔
 CLICK_COOLDOWN = 0.4        # 点击后冷却；同坐标重复点击由 do_click 的 3s 去重兜底
 MUTE_ON_START = True        # 开始运行就静音手机，停止后恢复原音量
+KEEP_AWAKE = os.environ.get("QISHUI_AWAKE", "1") != "0"
+                            # 运行期间同时禁止手机息屏和电脑休眠，停止后恢复
 OCR_MAX_WIDTH = 720         # OCR 缩放宽度（太小会漏「取消」等小字，别低于 600）
 SAVE_CLICK_DEBUG = True     # 命中时保存标注截图
 DUMP_PATH = "/sdcard/qishui_dump.xml"
@@ -77,6 +90,8 @@ FREE_LISTEN_ROI = (0.55, 0.73, 0.97, 0.90)
 FAST_TOP_ROI = (0.62, 0.02, 1.00, 0.18)
 FAST_REWARD_ROI = (0.10, 0.38, 0.90, 0.66)
 FAST_BOTTOM_ROI = (0.00, 0.80, 1.00, 0.99)
+# 第N天畅听奖励弹窗：标题在 0.6 附近、按钮到 0.89，需要比 FAST_REWARD_ROI 更大
+MODAL_ROI = (0.02, 0.38, 0.98, 0.96)
 # ===========================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -92,6 +107,203 @@ IOS_BUNDLE_ID = "com.soda.music"
 IOS_LAST_ERROR = ""
 IOS_CORE_LAST_ERROR = ""
 LAST_FREE_DAYS = None
+
+
+# ============ 点击坐标可编辑层 ============
+# 这些点是"没有文字、只能按位置点"的图标落点。默认值来自本机实测，
+# 换机型/换分辨率时可在控制台「点击坐标」面板里改，存进 click_points.json。
+CLICK_POINTS_PATH = os.path.join(SCRIPT_DIR, "click_points.json")
+CLICK_POINT_SPECS = [
+    # ---- 广告页 / 提示条 ----
+    {"key": "empty_video_close", "name": "当前无新视频 ×",
+     "desc": "「当前无新视频」提示，点广告页右上角 X 关掉",
+     "x": 0.920, "y": 0.037},
+    {"key": "reward_capsule_close", "name": "领取成功 ×",
+     "desc": "结束页「领取成功」灰胶囊右端的叉",
+     "x": 0.914, "y": 0.073},
+    {"key": "skip_button", "name": "跳过广告（兜底）",
+     "desc": "OCR 认不出跳过按钮时按这个位置点",
+     "x": 0.900, "y": 0.075},
+    {"key": "ad_close", "name": "关闭广告（兜底）",
+     "desc": "广告结束页「关闭广告」按钮",
+     "x": 0.900, "y": 0.940},
+    # ---- 领奖 / 结束页 ----
+    {"key": "reward_button", "name": "领取奖励（兜底）",
+     "desc": "中央「领取奖励」按钮，OCR 认不出时按这里点",
+     "x": 0.500, "y": 0.530},
+    {"key": "watch_continue", "name": "继续观看（兜底）",
+     "desc": "「继续观看」按钮，通常与领取奖励同区",
+     "x": 0.500, "y": 0.560},
+    {"key": "insist_exit", "name": "坚持退出（兜底）",
+     "desc": "挽留弹窗左侧「坚持退出」",
+     "x": 0.340, "y": 0.560},
+    {"key": "exit_not_watch", "name": "退出不看了（兜底）",
+     "desc": "挽留弹窗右侧「退出不看了」",
+     "x": 0.660, "y": 0.560},
+    # ---- 奖励弹窗（第N天畅听）----
+    {"key": "modal_unlock", "name": "立即解锁第N天畅听",
+     "desc": "奖励弹窗底部大绿按钮，点了继续看广告解锁",
+     "x": 0.500, "y": 0.813},
+    {"key": "modal_card", "name": "第N天畅听卡片",
+     "desc": "弹窗里「再看N个提前领」那张卡",
+     "x": 0.720, "y": 0.725},
+    {"key": "modal_lossless", "name": "看N个视频享无损音质",
+     "desc": "奖励弹窗底部灰色按钮（无损音质任务）",
+     "x": 0.500, "y": 0.888},
+    {"key": "modal_close", "name": "奖励弹窗 ×",
+     "desc": "弹窗右上角关闭，关掉后回首页",
+     "x": 0.872, "y": 0.552},
+    # ---- 首页 / 直播间 ----
+    {"key": "free_listen", "name": "免费听N天",
+     "desc": "首页右下角入口，OCR 认不出时按这里进广告",
+     "x": 0.860, "y": 0.880},
+    {"key": "live_cancel", "name": "取消进入直播间",
+     "desc": "「N秒后进入直播间」提示上的取消",
+     "x": 0.500, "y": 0.600},
+]
+CLICK_POINTS = {}          # key -> (x, y)，值为相对屏幕宽高的比例
+CUSTOM_POINTS = []         # 用户自己加的点：[{key, name, x, y}]，同样存进 click_points.json
+
+
+def load_click_points():
+    """从 click_points.json 读取覆盖值；文件不存在或损坏就只用默认值。"""
+    global CLICK_POINTS, CUSTOM_POINTS
+    pts = {}
+    customs = []
+    try:
+        with open(CLICK_POINTS_PATH, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        for spec in CLICK_POINT_SPECS:
+            item = raw.get(spec["key"])
+            if isinstance(item, dict):
+                x = float(item.get("x"))
+                y = float(item.get("y"))
+                if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                    pts[spec["key"]] = (x, y)
+        for item in (raw.get("custom") or []):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()[:24]
+            try:
+                x = float(item.get("x"))
+                y = float(item.get("y"))
+            except Exception:
+                continue
+            if not name or not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                continue
+            key = "custom_%d" % (len(customs) + 1)
+            customs.append({"key": key, "name": name, "x": round(x, 4), "y": round(y, 4)})
+            pts[key] = (x, y)
+    except Exception:
+        pts, customs = {}, []
+    CLICK_POINTS = pts
+    CUSTOM_POINTS = customs
+    return pts
+
+
+def save_click_points(data):
+    """写入覆盖值。内置点的 key 固定；custom 列表整体替换（可增删）。"""
+    clean = {}
+    for spec in CLICK_POINT_SPECS:
+        item = (data or {}).get(spec["key"])
+        if item is None:
+            continue
+        try:
+            x = round(float(item.get("x")), 4)
+            y = round(float(item.get("y")), 4)
+        except Exception:
+            raise ValueError("坐标必须是数字")
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError("坐标必须在 0~1 之间（相对屏幕的比例）")
+        clean[spec["key"]] = {"x": x, "y": y}
+
+    customs = []
+    for item in ((data or {}).get("custom") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()[:24]
+        try:
+            x = round(float(item.get("x")), 4)
+            y = round(float(item.get("y")), 4)
+        except Exception:
+            raise ValueError("自定义坐标必须是数字")
+        if not name:
+            raise ValueError("自定义坐标要有名字")
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError("自定义坐标必须在 0~1 之间")
+        customs.append({"name": name, "x": x, "y": y})
+    if customs:
+        clean["custom"] = customs
+
+    tmp = CLICK_POINTS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(clean, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, CLICK_POINTS_PATH)
+    load_click_points()
+    return clean
+
+
+def points_table():
+    """给控制台用的完整表：默认值 + 当前覆盖值 + 生效值。"""
+    rows = []
+    for spec in CLICK_POINT_SPECS:
+        custom = CLICK_POINTS.get(spec["key"])
+        x, y = custom if custom else (spec["x"], spec["y"])
+        rows.append({"key": spec["key"], "name": spec["name"], "desc": spec["desc"],
+                     "x": round(x, 4), "y": round(y, 4),
+                     "defaultX": spec["x"], "defaultY": spec["y"],
+                     "custom": bool(custom), "extra": False})
+    for item in CUSTOM_POINTS:
+        rows.append({"key": item["key"], "name": item["name"], "desc": "自定义",
+                     "x": item["x"], "y": item["y"],
+                     "defaultX": item["x"], "defaultY": item["y"],
+                     "custom": True, "extra": True})
+    return rows
+
+
+def point_of(key, fallback):
+    """取生效坐标（比例）。用户改过就用用户的。"""
+    return CLICK_POINTS.get(key, fallback)
+
+
+# ============ 实时视频流 ============
+# 由 qishui_gui 创建并注入；一旦有活流，截图就走解码帧，不再 adb screencap。
+_DEVICE_STREAM = None
+
+
+def set_device_stream(stream):
+    global _DEVICE_STREAM
+    _DEVICE_STREAM = stream
+
+
+def get_device_stream():
+    return _DEVICE_STREAM
+
+
+def _stream_frame(after=0.0, timeout=0.0):
+    """从活流取一帧解码画面；没有流或流断了返回 None。"""
+    stream = _DEVICE_STREAM
+    if stream is None:
+        return None
+    try:
+        if not stream.alive():
+            return None
+        img, ts = stream.wait_frame(after=after, timeout=timeout) if timeout else stream.frame()
+    except Exception:
+        return None
+    if img is None:
+        return None
+    # 手机端为了 30fps 会把画面缩到 720 宽编码，识别/点击都按设备真实分辨率算，
+    # 所以这里把流帧放大回设备尺寸，坐标才能 1:1 对上 input tap
+    try:
+        dw, dh = screen_size()
+    except Exception:
+        dw, dh = 0, 0
+    h, w = img.shape[:2]
+    if dw and dh and (w != dw or h != dh):
+        import cv2
+        img = cv2.resize(img, (int(dw), int(dh)), interpolation=cv2.INTER_LINEAR)
+    return img
 
 
 def _apply_profile_settings():
@@ -170,7 +382,14 @@ def load_profile():
     global PROFILE
     PROFILE = read_profile()
     _apply_profile_settings()
+    load_click_points()
     return PROFILE
+
+
+try:                      # 导入时就应用一次坐标覆盖，GUI 不必先调 load_profile
+    load_click_points()
+except Exception:
+    CLICK_POINTS = {}
 
 
 def save_profile(data):
@@ -214,6 +433,7 @@ saved_volume = None
 uia_ok = None
 uia_fails = 0
 last_click = {"target": None, "x": -1, "y": -1, "ts": 0.0}
+CLICK_HISTORY = collections.deque(maxlen=80)   # 最近点过的事件，控制台列表用
 
 
 # ------------------------- adb 基础 -------------------------
@@ -635,7 +855,59 @@ def _wda_screenshot_png(timeout=8):
     return None
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _strip_png(data):
+    """多显示器机型 screencap 会在 PNG 前打一行 [Warning]，污染二进制流，
+    这里截取真正的 PNG 起点，避免 cv2.imdecode 直接返回 None（画面空白、读不到屏幕）。"""
+    if not data:
+        return None
+    idx = data.find(_PNG_SIG)
+    if idx < 0:
+        return None
+    return data[idx:] if idx else data
+
+
+def _find_raw_header(data):
+    """在 screencap 原始（无 -p）输出里定位 12 字节头。
+    头部前面可能被 [Warning] 文字污染，所以从前往后试。返回 (offset, w, h, fmt)。"""
+    n = len(data)
+    limit = min(n - 16, 4096)
+    for off in range(0, max(0, limit)):
+        w = int.from_bytes(data[off:off + 4], "little")
+        h = int.from_bytes(data[off + 4:off + 8], "little")
+        fmt = int.from_bytes(data[off + 8:off + 12], "little")
+        if not (100 <= w <= 5000 and 100 <= h <= 5000 and 1 <= fmt <= 4):
+            continue
+        bpp = 4 if fmt in (1, 2) else (3 if fmt == 3 else 2)
+        if n - (off + 12) >= w * h * bpp:
+            return off + 12, w, h, fmt
+    return None
+
+
+def _decode_raw_capture(data):
+    """把 screencap 原始帧转成 BGR 图。比 PNG 少一次设备端压缩，实测快 25%~30%。"""
+    import cv2
+    import numpy as np
+    found = _find_raw_header(data or b"")
+    if not found:
+        return None
+    off, w, h, fmt = found
+    try:
+        if fmt in (1, 2):  # RGBA_8888 / RGBX_8888
+            arr = np.frombuffer(data[off:off + w * h * 4], np.uint8).reshape(h, w, 4)
+            return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+        if fmt == 3:  # RGB_888
+            arr = np.frombuffer(data[off:off + w * h * 3], np.uint8).reshape(h, w, 3)
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return None
+    return None
+
+
 def _png_size(data):
+    data = _strip_png(data)
     if not data or len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return 0, 0
     try:
@@ -969,15 +1241,7 @@ def adb(args, binary=False, timeout=20, serial=None):
         r = subprocess.run(cmd + args, capture_output=True, timeout=timeout, **_NOWIN)
         if r.returncode != 0:
             return None
-        out = r.stdout
-        # Android 多显示屏设备（如小米 17 Pro Max）的 screencap 会在 stdout 前
-        # 输出 "[Warning] Multiple displays were found..."，污染 PNG 二进制流，
-        # 导致 cv2.imdecode 返回 None。这里按 PNG magic 定位真正的图片起始位置。
-        if binary and out and any(str(a) == "screencap" for a in args):
-            idx = out.find(b"\x89PNG\r\n\x1a\n")
-            if idx > 0:
-                out = out[idx:]
-        return out if binary else out.decode("utf-8", "ignore")
+        return r.stdout if binary else r.stdout.decode("utf-8", "ignore")
     except Exception:
         return None
 
@@ -1230,22 +1494,106 @@ def get_ocr():
     global ocr_engine
     if ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        ocr_engine = RapidOCR(det_limit_side_len=512, det_limit_type="max")
+        # 默认单线程推理一屏要 1.5~3 秒，开 8 线程后约 0.5 秒；
+        # 留出余量给视频编码，别把 20 核全占了
+        ocr_engine = RapidOCR(det_limit_side_len=512, det_limit_type="max",
+                              intra_op_num_threads=8, inter_op_num_threads=1)
     return ocr_engine
 
 
-def screenshot():
-    if PLATFORM == "ios":
-        return ios_screenshot()
+_frame_cache = {"img": None, "ts": 0.0, "ret_ts": 0.0,
+                "last_click": 0.0, "last_req": 0.0, "thread": None}
+
+
+def _capture_frame():
+    """真正抓一帧：有实时流就取解码帧，否则走 screencap（原始帧优先，失败退 PNG）。"""
     import cv2
     import numpy as np
-    data = adb(["exec-out", "screencap", "-p"], binary=True, timeout=10)
-    if not data:
-        return None
-    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    img = _stream_frame()
+    if img is not None:
+        return img
+    if RAW_CAPTURE:
+        img = _decode_raw_capture(adb(["exec-out", "screencap"], binary=True, timeout=10))
+    if img is None:
+        data = _strip_png(adb(["exec-out", "screencap", "-p"], binary=True, timeout=10))
+        if not data:
+            return None
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if img is not None:
         h, w = img.shape[:2]
         set_screen_size(w, h)  # 以真实截图为准，避免 wm size 分辨率不一致
+    return img
+
+
+def _prefetch_loop():
+    """后台连续抓帧；没人用画面时降频，避免空转占 CPU/USB。
+
+    有实时流时这个线程直接闲置——流本身每帧都在更新，不需要再截图。
+    """
+    cache = _frame_cache
+    while True:
+        try:
+            if _DEVICE_STREAM is not None and _DEVICE_STREAM.alive():
+                time.sleep(0.5)
+                continue
+            if time.time() - cache["last_req"] > 1.5:
+                time.sleep(0.8)
+                continue
+            img = _capture_frame()
+            if img is not None:
+                cache["img"] = img
+                cache["ts"] = time.time()
+            else:
+                time.sleep(0.2)
+        except Exception:
+            time.sleep(0.3)
+
+
+def screenshot():
+    """取最新一帧。有实时流时直接取解码帧（毫秒级），否则走后台预抓帧流水线。"""
+    if PLATFORM == "ios":
+        return ios_screenshot()
+    cache = _frame_cache
+    cache["last_req"] = time.time()
+
+    # 实时流优先：等一个"点击之后"的新帧，最多 0.4 秒
+    if _DEVICE_STREAM is not None and _DEVICE_STREAM.alive():
+        want = cache["last_click"]
+        img = _stream_frame(after=want, timeout=0.4)
+        if img is not None:
+            cache["img"], cache["ts"], cache["ret_ts"] = img, time.time(), time.time()
+            return img
+
+    if not PREFETCH:
+        img = _capture_frame()
+        if img is not None:
+            cache["img"], cache["ts"], cache["ret_ts"] = img, time.time(), time.time()
+        return img
+    th = cache["thread"]
+    if th is None or not th.is_alive():
+        t = threading.Thread(target=_prefetch_loop, name="qishui-capture", daemon=True)
+        cache["thread"] = t
+        t.start()
+
+    deadline = time.time() + 0.65
+    while True:
+        img = cache["img"]
+        ts = cache["ts"]
+        if (img is not None
+                and ts > cache["last_click"]          # 点击之后必须拿新帧，别拿旧画面做判断
+                and ts != cache["ret_ts"]
+                and time.time() - ts < 2.0):
+            cache["ret_ts"] = ts
+            return img
+        if time.time() >= deadline:
+            break
+        time.sleep(0.03)
+
+    img = _capture_frame()
+    if img is not None:
+        cache["img"] = img
+        cache["ts"] = time.time()
+        cache["ret_ts"] = cache["ts"]
     return img
 
 
@@ -1457,10 +1805,45 @@ def do_click(x, y, target, label, source, screen=None):
 
     click_seq += 1
     last_click.update(target=target, x=x, y=y, ts=now)
+    _frame_cache["last_click"] = now  # 点完必须等一张更新过的截图，避免拿旧画面反复点
+    w, h = screen_size()
+    CLICK_HISTORY.append({
+        "seq": click_seq,
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "ts": round(now, 3),
+        "target": target, "label": label, "source": source,
+        "x": int(x), "y": int(y),
+        "xr": round(x / float(w), 4) if w else 0.0,
+        "yr": round(y / float(h), 4) if h else 0.0,
+    })
     print(f"  >>> 点击 #{click_seq} [{datetime.now():%H:%M:%S}] "
           f"{target} <- 「{label}」 @({x},{y}) via {source}")
     tap_device(x, y)
     save_debug(screen, x, y, target, label)
+    return True
+
+
+def click_history():
+    """最近点过的事件，给控制台列表用（新的在前）。"""
+    return list(CLICK_HISTORY)[::-1]
+
+
+def note_click(x, y, target="手动点击", label="", source="控制台"):
+    """控制台上直接点画面/按钮时记一条，方便回看和复点。"""
+    global click_seq
+    click_seq += 1
+    now = time.time()
+    last_click.update(target=target, x=x, y=y, ts=now)
+    w, h = screen_size()
+    CLICK_HISTORY.append({
+        "seq": click_seq,
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "ts": round(now, 3),
+        "target": target, "label": label, "source": source,
+        "x": int(x), "y": int(y),
+        "xr": round(x / float(w), 4) if w else 0.0,
+        "yr": round(y / float(h), 4) if h else 0.0,
+    })
     return True
 
 
@@ -1508,6 +1891,214 @@ def try_cancel_live_enter(nodes, source):
     return False
 
 
+_CROSS_CHARS = "×✕✖╳⨯✗╱"
+
+
+def _is_cross_label(text):
+    t = (text or "").strip()
+    if not t or len(t) > 3:
+        return False
+    return any(c in t for c in _CROSS_CHARS) or t.lower() in ("x", "xx", "xxx")
+
+
+def _node_box(node):
+    if len(node) >= 7:
+        return node[3], node[4], node[5], node[6]
+    return node[1], node[2], node[1], node[2]
+
+
+def _nearby_cross_point(nodes, node, sw, sh, vpad=0.8, hwin=0.15):
+    """在 pending 节点附近找叉号：同一行 ±vpad*字高，横向 ±max(hwin*屏宽, 2倍字宽)。
+    右侧优先，左侧兜底。找不到返回 None。"""
+    x1, y1, x2, y2 = _node_box(node)
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+    span = max(sw * hwin, w * 2.0)
+    cands = []
+    for n in nodes:
+        if not _is_cross_label(n[0]):
+            continue
+        cx, cy = n[1], n[2]
+        if not (y1 - h * vpad <= cy <= y2 + h * vpad):
+            continue
+        if not (x1 - span <= cx <= x2 + span):
+            continue
+        cands.append(((0 if cx > node[1] else 1), abs(cx - x2), cx, cy))
+    if not cands:
+        return None
+    cands.sort()
+    return (cands[0][2], cands[0][3])
+
+
+_empty_video_state = {"ts": 0.0, "n": 0}
+
+
+_CROSS_ONLY = ("×", "✕", "✖", "╳", "X", "x", "⨯")
+
+
+def find_ocr_cross_point(nodes, sw, sh):
+    """先让 OCR 自己报坐标：找右上角那块「只由一个叉号组成」的节点。
+    设备原生分辨率（1200 宽）下能稳定认出图标里的 '×'，比像素猜位置更准。
+    返回 (x, y)；没有就返回 None。"""
+    if not nodes:
+        return None
+    best = None
+    for n in nodes:
+        t = (n[0] or "").strip()
+        if not t or len(t) > 3:
+            continue                      # 「领取成功×」这种长串不算，那是胶囊
+        if not all(ch in "".join(_CROSS_ONLY) + " " for ch in t):
+            continue
+        cx, cy = n[1], n[2]
+        if cx < sw * 0.70 or cy > sh * 0.15:
+            continue                      # 限定右上角
+        key = (cy, -cx)                   # 越靠上、越靠右优先
+        if best is None or key < best[0]:
+            best = (key, cx, cy)
+    return (best[1], best[2]) if best else None
+
+
+def find_close_icon(screen, roi=None):
+    """在右上角找广告页的关闭 X（OCR 读不出来，靠亮度连通域找）。
+    返回原图坐标 (x, y)；找不到返回 None。"""
+    if screen is None:
+        return None
+    import cv2
+    import numpy as np
+    h, w = screen.shape[:2]
+    roi = roi or EMPTY_VIDEO_CLOSE_ROI
+    x1 = max(0, min(w - 1, int(w * roi[0])))
+    y1 = max(0, min(h - 1, int(h * roi[1])))
+    x2 = max(x1 + 1, min(w, int(w * roi[2])))
+    y2 = max(y1 + 1, min(h, int(h * roi[3])))
+    crop = screen[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    mask = (gray > 200).astype(np.uint8) * 255
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=1)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    icons, discs = [], []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 80:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(c)
+        cx, cy = bx + bw // 2, by + bh // 2
+        # ① 纯 X 笔画：小方块，长宽接近
+        if 8 <= bw <= 70 and 8 <= bh <= 70 and 0.5 <= bw / float(bh) <= 2.0:
+            icons.append((cy, -cx, x1 + cx, y1 + cy))
+        # ② 白底圆按钮：整块很大的亮圆
+        elif 40 <= bw <= 140 and 40 <= bh <= 140 and 3000 <= area <= 40000:
+            discs.append((cy, -cx, x1 + cx, y1 + cy))
+
+    for group in (icons, discs):
+        if group:
+            group.sort()          # 越靠上、越靠右优先
+            return group[0][2], group[0][3]
+    return None
+
+
+def dismiss_empty_video(nodes, source, screen=None):
+    """识别「当前无新视频」→ 点广告页右上角的 X 关掉残留广告。
+    找不到图标就按实测比例点右上角，再不行按返回键。"""
+    if not nodes:
+        return False
+    sw, sh = screen_size()
+    target = None
+    for n in nodes:
+        label = (n[0] or "").replace(" ", "").replace("\u3000", "")
+        if any(kw in label for kw in EMPTY_VIDEO_KEYWORDS):
+            target = n
+            break
+    if target is None:
+        return False
+
+    now = time.time()
+    if now - _empty_video_state["ts"] < 2.5:
+        return False                      # 刚点过，先让画面反应一下
+    _empty_video_state["ts"] = now
+    _empty_video_state["n"] += 1
+
+    if _empty_video_state["n"] > 6:
+        print("  >>> 「当前无新视频」反复出现，改用返回键")
+        back_device()
+        _empty_video_state["n"] = 0
+        return True
+
+    # 用户在校准面板里指定过坐标，就完全按用户的点走，不再猜
+    custom = CLICK_POINTS.get("empty_video_close")
+    if custom:
+        print("  >>> 按校准坐标点关闭叉 @(%d,%d)" % (int(sw * custom[0]), int(sh * custom[1])))
+        do_click(int(sw * custom[0]), int(sh * custom[1]),
+                 "当前无新视频×", target[0], source, screen)
+        return True
+
+    # ① 先用 OCR 报的坐标：右上角那个独立叉号节点（本机实测 1107,99）
+    pt = find_ocr_cross_point(nodes, sw, sh)
+    if pt:
+        print("  >>> OCR 认出的关闭叉 @(%d,%d)" % (pt[0], pt[1]))
+        do_click(pt[0], pt[1], "当前无新视频×", target[0], source, screen)
+        return True
+
+    # ② OCR 没认出（图标太小/低分辨率截图）就用亮度连通域找
+    pt = find_close_icon(screen)
+    if pt:
+        do_click(pt[0], pt[1], "当前无新视频×", target[0], source, screen)
+        return True
+
+    # ③ OCR 能在提示文字附近认出叉（少数机型提示自带叉）
+    pt = _nearby_cross_point(nodes, target, sw, sh, vpad=1.2, hwin=0.20)
+    if pt:
+        do_click(pt[0], pt[1], "当前无新视频×", target[0], source, screen)
+        return True
+
+    # ④ 兜底：按比例点右上角（默认 0.920 / 0.037，可在控制台改成自己的坐标）
+    px, py = point_of("empty_video_close", EMPTY_VIDEO_CLOSE_FALLBACK)
+    do_click(int(sw * px), int(sh * py),
+             "当前无新视频×", target[0], source, screen)
+    return True
+
+
+def _reward_capsule_close_point(nodes, node, sw, sh):
+    """「领取成功 ×」胶囊的落点：优先点右边的叉，绝不点文字中心。"""
+    custom = CLICK_POINTS.get("reward_capsule_close")
+    if custom:
+        return (int(sw * custom[0]), int(sh * custom[1]))
+    label = node[0] or ""
+    if len(node) >= 7:
+        x1, y1, x2, y2 = node[3], node[4], node[5], node[6]
+    else:
+        x1 = x2 = node[1]
+        y1 = y2 = node[2]
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+
+    # ① OCR 把「领取成功 ×」识别成一整段：叉在这一段的右端
+    if any(c in label for c in _CROSS_CHARS) or label.strip().lower().endswith("x"):
+        return (int(x2 - w * 0.12), int((y1 + y2) / 2))
+
+    # ② 叉是独立节点：同一行里离文字最近的叉（右边优先，左边也兜着）
+    cands = []
+    for n in nodes:
+        if not _is_cross_label(n[0]):
+            continue
+        cx, cy = n[1], n[2]
+        if not (y1 - h * 0.8 <= cy <= y2 + h * 0.8):
+            continue
+        if not (x1 - max(sw * 0.15, w * 1.8) <= cx <= x2 + max(sw * 0.15, w * 1.8)):
+            continue
+        right_side = cx > node[1]
+        cands.append(((0 if right_side else 1), abs(cx - x2), cx, cy))
+    if cands:
+        cands.sort()
+        return (cands[0][2], cands[0][3])
+
+    # ③ 兜底：点文字框右侧外扩一点（胶囊内叉的常规位置）
+    return (int(min(sw - 8, x2 + max(8, h * 0.45))), int((y1 + y2) / 2))
+
+
 def match_and_click(nodes, source, screen=None, targets=None):
     """在节点里找目标并点击。命中返回目标字符串，否则 None"""
     if not nodes:
@@ -1539,7 +2130,11 @@ def match_and_click(nodes, source, screen=None, targets=None):
             cands.sort(key=lambda c: (-c[1], c[2]))  # 偏右上
 
         label, cx, cy = cands[0][0], cands[0][1], cands[0][2]
-        # 「领取成功 ×」是同一个胶囊按钮，整个都能点，直接点中心最稳
+        if target == "领取成功":
+            # 不要点「领取成功」文字，要点它右边的叉（×），否则胶囊只亮不关
+            px, py = _reward_capsule_close_point(nodes, cands[0], sw, sh)
+            do_click(px, py, "领取成功×", label, source, screen)
+            return target
         do_click(cx, cy, target, label, source, screen)
         return target
 
@@ -1560,6 +2155,58 @@ def _merge_ocr_nodes(*groups):
     return merged
 
 
+# ---- 奖励弹窗「再看N个提前享第M天畅听」----
+# 标题里也带「再看」，旧逻辑命中标题就点，等于什么都没点，
+# 脚本于是空转到被判「App 假死」。真正可点的是按钮/卡片，标题必须排除。
+MODAL_TITLE_MARKS = ("提前享", "恭喜获得")
+MODAL_ACTION_RULES = [
+    ("立即解锁", 100), ("提前领", 90), ("免费听", 80),
+    ("看2个视频", 70), ("看3个视频", 70), ("领取", 60), ("再看", 40),
+]
+MODAL_SKIP_MARKS = ("恭喜获得", "已领取", "已获得", "提前享")
+_modal_state = {"n": 0}
+
+
+def reward_modal_visible(nodes):
+    """页面上是否挂着第N天畅听类奖励弹窗（靠标题判定）。"""
+    for n in nodes or []:
+        compact = (n[0] or "").replace(" ", "").replace("\u3000", "")
+        if any(m in compact for m in MODAL_TITLE_MARKS):
+            return True
+    return False
+
+
+def modal_action_nodes(nodes):
+    """按优先级挑弹窗上真正能点的节点；标题、已领取、恭喜获得一律排除。"""
+    best = []
+    for n in nodes or []:
+        compact = (n[0] or "").replace(" ", "").replace("\u3000", "")
+        if not compact:
+            continue
+        if "提前领" not in compact and any(m in compact for m in MODAL_SKIP_MARKS):
+            continue
+        for kw, score in MODAL_ACTION_RULES:
+            if kw in compact:
+                best.append((score, n))
+                break
+    best.sort(key=lambda t: -t[0])
+    return [n for _, n in best]
+
+
+def click_reward_modal(nodes, source, screen, attempt=0):
+    """点奖励弹窗上可用的按钮；OCR 全认不出时按「立即解锁/关闭」坐标兜底。"""
+    picks = modal_action_nodes(nodes)
+    if picks:
+        n = picks[0]
+        do_click(n[1], n[2], "弹窗按钮", n[0], source, screen)
+        return n[0]
+    sw, sh = screen_size()
+    key, fb = ("modal_close", (0.872, 0.552)) if attempt >= 2 else ("modal_unlock", (0.500, 0.813))
+    px, py = point_of(key, fb)
+    do_click(px * sw, py * sh, "奖励弹窗", "坐标兜底:" + key, "point", screen)
+    return "坐标兜底"
+
+
 def fast_scan_and_click(screen, source="ocr", idle=0):
     """只扫描按钮附近区域并尝试点击，返回 (命中目标, 本轮OCR节点)。"""
     global LAST_FREE_DAYS
@@ -1570,21 +2217,35 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     # 广告播放期间不扫描免费听/底部区域，每轮 OCR 从 5 次降到 2 次。
     top_nodes = _ocr_region(screen, FAST_TOP_ROI)
     reward_nodes = _ocr_region(screen, FAST_REWARD_ROI)
+    combined = _merge_ocr_nodes(top_nodes, reward_nodes)
+
+    # 「当前无新视频」必须最先判：这时页面上还有一条「领取成功 ×」胶囊，
+    # 先点它就会一直空转点胶囊，永远轮不到右上角那颗真正的 X。
+    if dismiss_empty_video(combined, source, screen):
+        return "当前无新视频×", combined
+
+    # 第N天畅听奖励弹窗：标题含「再看」，先按可点元素处理，避免点子标题空转
+    if reward_modal_visible(combined):
+        modal_nodes = _ocr_region(screen, MODAL_ROI)
+        label = click_reward_modal(modal_nodes or combined, source, screen, _modal_state["n"])
+        _modal_state["n"] += 1
+        return "弹窗:" + label, _merge_ocr_nodes(combined, modal_nodes or [])
+    _modal_state["n"] = 0
 
     # 奖励弹窗的「领取奖励」优先级高于广告结束页右上角的「领取成功 ×」。
     # 后者只是一条关闭胶囊，先点它会反复关掉顶部提示，中央弹窗永远不动。
     hit = match_and_click(reward_nodes, source, screen, targets=REWARD_TARGETS)
     if hit:
-        return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+        return hit, combined
 
     hit = match_and_click(top_nodes, source, screen, targets=CLOSE_TARGETS)
     if hit:
-        return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+        return hit, combined
 
     if ENABLE_SKIP:
         hit = match_and_click(top_nodes, source, screen, targets=SKIP_TARGETS)
         if hit:
-            return hit, _merge_ocr_nodes(top_nodes, reward_nodes)
+            return hit, combined
 
     # 极速模式下按间隔补扫边缘按钮；非极速模式保持原来的完整扫描。
     scan_edges = (not AD_FAST_MODE) or (
@@ -1611,6 +2272,10 @@ def fast_scan_and_click(screen, source="ocr", idle=0):
     bottom_nodes = _ocr_region(screen, FAST_BOTTOM_ROI)
     combined = _merge_ocr_nodes(combined, free_nodes, bottom_nodes)
     hit = match_and_click(combined, source, screen)
+    if hit:
+        return hit, combined
+    if dismiss_empty_video(combined, source, screen):
+        return "当前无新视频×", combined
     return hit, combined
 
 
@@ -1670,6 +2335,186 @@ def set_music_volume(idx):
         return False
     time.sleep(0.15)
     return get_music_volume() == int(idx)
+
+
+# ------------------------- 运行期间防休眠（手机 + 电脑） -------------------------
+# 落盘保存「开启前的原始设置」，控制台异常退出后下次启动也能还原
+AWAKE_STATE_PATH = os.path.join(SCRIPT_DIR, ".awake_state.json")
+_awake_state = {"stay_on_prev": None, "timeout_prev": None, "pc": False, "phone": False}
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def _awake_state_load():
+    try:
+        with open(AWAKE_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            if _awake_state["stay_on_prev"] is None:
+                _awake_state["stay_on_prev"] = data.get("stay_on_prev")
+            if _awake_state["timeout_prev"] is None:
+                _awake_state["timeout_prev"] = data.get("timeout_prev")
+    except Exception:
+        pass
+
+
+def _awake_state_save():
+    try:
+        with open(AWAKE_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"stay_on_prev": _awake_state["stay_on_prev"],
+                       "timeout_prev": _awake_state["timeout_prev"]}, f)
+    except Exception:
+        pass
+
+
+def _awake_state_clear():
+    try:
+        os.remove(AWAKE_STATE_PATH)
+    except Exception:
+        pass
+
+
+def _pc_keep_awake(on):
+    """Windows：ES_DISPLAY_REQUIRED 保证屏幕不休眠，ES_SYSTEM_REQUIRED 保证系统不睡眠。
+    注意该状态是「按线程」生效的，必须和跑任务的线程在同一个线程里调用。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        flag = (ES_CONTINUOUS
+                | ((ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if on else 0))
+        if ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flag)) == 0:
+            return False
+        _awake_state["pc"] = bool(on)
+        return True
+    except Exception:
+        return False
+
+
+_unlock_fail_ts = 0.0
+
+
+def _keyguard_showing():
+    try:
+        out = adb(["shell", "dumpsys", "window"], timeout=10) or ""
+    except Exception:
+        return False
+    return "isKeyguardShowing=true" in out
+
+
+def _unlock_keyguard():
+    """锁屏页是静止画面，OCR 只能认到「上滑解锁」，广告页永远不会自己出来。
+    设了密码的设备脚本解不开，60 秒内只提示一次，别刷日志。"""
+    global _unlock_fail_ts
+    if PLATFORM != "android" or not _keyguard_showing():
+        return True
+    if time.time() - _unlock_fail_ts < 60.0:
+        return False
+    adb(["shell", "wm", "dismiss-keyguard"], timeout=8)
+    time.sleep(0.5)
+    adb(["shell", "input", "swipe", "600", "2600", "600", "700", "400"], timeout=8)
+    time.sleep(0.8)
+    if _keyguard_showing():
+        _unlock_fail_ts = time.time()
+        print("⚠️ 手机锁屏中（设了密码脚本解不开），请手动解锁并保持亮屏")
+        return False
+    print("🔓 已解开锁屏")
+    return True
+
+
+def _android_keep_awake(on):
+    """Android：svc power stayon + stay_on_while_plugged_in，插着 USB 就不会息屏；
+    顺手补一次 WAKEUP，保证一开始就是亮屏状态。停止时把原设置还原。"""
+    if PLATFORM != "android":
+        return False
+    if on:
+        _awake_state_load()
+        if _awake_state["stay_on_prev"] is None:
+            out = (adb(["shell", "settings", "get", "global",
+                        "stay_on_while_plugged_in"], timeout=8) or "").strip()
+            _awake_state["stay_on_prev"] = out if out.isdigit() else "0"
+        if _awake_state["timeout_prev"] is None:
+            out = (adb(["shell", "settings", "get", "system",
+                        "screen_off_timeout"], timeout=8) or "").strip()
+            _awake_state["timeout_prev"] = out if out.lstrip("-").isdigit() else "60000"
+            _awake_state_save()
+        adb(["shell", "svc", "power", "stayon", "true"], timeout=8)
+        adb(["shell", "settings", "put", "global", "stay_on_while_plugged_in", "7"], timeout=8)
+        # 无线调试时手机不插电，上面的 stayon 不生效，必须把息屏超时也调掉，
+        # 否则息屏 → WiFi 休眠 → adb forward 失效 → 「无法连接视频端口 27183」
+        adb(["shell", "settings", "put", "system", "screen_off_timeout",
+             "2147483647"], timeout=8)
+        adb(["shell", "input", "keyevent", "224"], timeout=8)  # KEYCODE_WAKEUP
+        # 这台折叠屏不认 WAKEUP，熄屏时截图全黑，需要按电源键才亮
+        scr = screenshot()
+        if scr is not None and float(scr.mean()) < 6.0:
+            adb(["shell", "input", "keyevent", "26"], timeout=8)
+            time.sleep(0.9)
+            if float((screenshot() or scr).mean()) < 6.0:
+                print("⚠️ 屏幕仍是黑的，请手动点亮手机")
+        # 锁屏页是静止画面，OCR 只会认到「上滑解锁」，必须解开再跑
+        _unlock_keyguard()
+        _awake_state["phone"] = True
+        return True
+
+    _awake_state_load()
+    adb(["shell", "svc", "power", "stayon", "false"], timeout=8)
+    prev = _awake_state["stay_on_prev"]
+    if prev is None or not str(prev).isdigit():
+        prev = "0"
+    adb(["shell", "settings", "put", "global", "stay_on_while_plugged_in", str(prev)], timeout=8)
+    tprev = _awake_state["timeout_prev"]
+    if tprev is None or not str(tprev).lstrip("-").isdigit():
+        tprev = "60000"
+    adb(["shell", "settings", "put", "system", "screen_off_timeout", str(tprev)], timeout=8)
+    _awake_state["phone"] = False
+    _awake_state["stay_on_prev"] = None
+    _awake_state["timeout_prev"] = None
+    _awake_state_clear()
+    return True
+
+
+def keep_awake(on=True):
+    """运行前调用一次；停止时传 False 还原。"""
+    if not KEEP_AWAKE:
+        return
+    if not on:
+        if PLATFORM == "android":
+            _android_keep_awake(False)
+            print("💤 已还原手机息屏策略")
+        if _awake_state["pc"] or on is False:
+            if _pc_keep_awake(False):
+                print("💤 已解除电脑防休眠")
+        return
+
+    if _pc_keep_awake(True):
+        print("💻 已阻止电脑休眠（屏幕保持点亮）")
+    if PLATFORM == "android":
+        if _android_keep_awake(True):
+            print("📱 已阻止手机息屏（插电常亮 + 已补一次唤醒）")
+    elif PLATFORM == "ios":
+        print("ℹ️  iPhone 无法用 adb 改息屏策略，请把「自动锁定」设为永不，电脑侧已挡住")
+
+
+_awake_check = {"ts": 0.0, "asleep": 0}
+
+
+def ensure_awake(every_rounds=12):
+    """长时间挂机时的兜底：隔一会儿看一眼手机是不是被系统息屏了，是就唤醒。"""
+    if not KEEP_AWAKE or PLATFORM != "android":
+        return
+    now = time.time()
+    if now - _awake_check["ts"] < 3.0:
+        return
+    _awake_check["ts"] = now
+    out = adb(["shell", "dumpsys", "power"], timeout=8) or ""
+    m = re.search(r"mWakefulness=(\w+)", out)
+    if m and m.group(1).lower() not in ("awake", "dreaming"):
+        adb(["shell", "input", "keyevent", "224"], timeout=8)
+        _awake_check["asleep"] += 1
+        print(f"💡 检测到手机息屏，已唤醒（{_awake_check['asleep']} 次）")
 
 
 def mute_on_start():
@@ -1847,17 +2692,28 @@ def _tap_free_listen():
         days = _parse_free_days_nodes(nodes)
         if days is not None:
             LAST_FREE_DAYS = days
-        for n in nodes:
-            if "再看" in n[0]:
-                do_click(n[1], n[2], "再看", n[0], "ocr", scr)
-                _wait_ad_transition(timeout=3.0)
-                return True
+        if reward_modal_visible(nodes):
+            click_reward_modal(nodes, "ocr", scr, _modal_state["n"])
+            _modal_state["n"] += 1
+            _wait_ad_transition(timeout=3.0)
+            return True
+        picks = modal_action_nodes(nodes)
+        if picks:
+            n = picks[0]
+            do_click(n[1], n[2], "弹窗按钮", n[0], "ocr", scr)
+            _wait_ad_transition(timeout=3.0)
+            return True
         for n in nodes:
             if "免费听" in n[0]:
                 do_click(n[1], n[2], "免费听", n[0], "ocr", scr)
                 _wait_ad_transition()
                 return True
         time.sleep(1.2)
+    # OCR 彻底认不出：按「免费听」坐标兜底试一次
+    sw, sh = screen_size()
+    px, py = point_of("free_listen", (0.860, 0.880))
+    do_click(px * sw, py * sh, "免费听", "坐标兜底", "point", None)
+    _wait_ad_transition()
     return False
 
 
@@ -1882,11 +2738,17 @@ def enter_next_ad():
         days = _parse_free_days_nodes(nodes)
         if days is not None:
             LAST_FREE_DAYS = days
-        for n in nodes:
-            if "再看" in n[0]:
-                do_click(n[1], n[2], "再看", n[0], "ocr", scr)
-                _wait_ad_transition(timeout=3.0)
-                return True
+        if reward_modal_visible(nodes):
+            click_reward_modal(nodes, "ocr", scr, _modal_state["n"])
+            _modal_state["n"] += 1
+            _wait_ad_transition(timeout=3.0)
+            return True
+        picks = modal_action_nodes(nodes)
+        if picks:
+            n = picks[0]
+            do_click(n[1], n[2], "弹窗按钮", n[0], "ocr", scr)
+            _wait_ad_transition(timeout=3.0)
+            return True
         for n in nodes:
             if "免费听" in n[0]:
                 do_click(n[1], n[2], "免费听", n[0], "ocr", scr)
@@ -2014,10 +2876,13 @@ def main():
         return
 
     mute_on_start()
+    keep_awake()
     idle = 0
     feeder_idle = 0
     try:
         while True:
+            if idle % 12 == 0:
+                ensure_awake()
             # 直播间检测放最前面：被拖进直播间后这里永远等不到目标按钮
             if in_live_room():
                 escape_live_room()
@@ -2070,6 +2935,7 @@ def main():
         print("\n已停止")
     finally:
         unmute()
+        keep_awake(False)
 
 
 if __name__ == "__main__":

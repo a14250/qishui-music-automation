@@ -19,7 +19,20 @@ from pathlib import Path
 
 
 BASE = Path(__file__).resolve().parent
-PYTHON = BASE / "python" / "python.exe"
+
+
+def _resolve_python() -> Path:
+    """便携版用 BASE/python/python.exe；源码运行回退到 .venv 或当前解释器。"""
+    for cand in (
+        BASE / "python" / "python.exe",
+        BASE / ".venv" / "Scripts" / "python.exe",
+    ):
+        if cand.exists():
+            return cand
+    return Path(sys.executable)
+
+
+PYTHON = _resolve_python()
 ADB = BASE / "platform-tools" / "adb.exe"
 APP = BASE / "qishui_gui.py"
 PROFILE = BASE / "device_profile.json"
@@ -234,6 +247,19 @@ def _show_iphone_setup() -> None:
 """)
 
 
+def _dw(text: str) -> int:
+    """按终端显示宽度计数：中文/全角算 2 列。"""
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _dw(text))
+
+
+LINE = "─" * 60
+
+
 def _first_run_wizard(imports_ok: bool, devices: list[dict[str, str]]) -> None:
     windows_ok, windows_label = _windows_status()
     apple_status = _apple_service_status().upper()
@@ -243,24 +269,28 @@ def _first_run_wizard(imports_ok: bool, devices: list[dict[str, str]]) -> None:
         "MISSING": "未安装（只影响 iPhone）",
     }.get(apple_status, apple_status)
 
-    print("\n" + "=" * 62)
-    print(" 首次使用 · 环境与驱动检查")
-    print("=" * 62)
-    print(f"  [{'OK' if windows_ok else '提示'}] 系统        {windows_label}")
-    print(f"  [{'OK' if imports_ok else '异常'}] 运行库      {'完整' if imports_ok else '缺失或损坏'}")
-    print(f"  [{'OK' if ADB.exists() else '异常'}] ADB         {'已内置' if ADB.exists() else '缺失'}")
-    print(f"  [{'OK' if apple_status == 'RUNNING' else '提示'}] iPhone 驱动  {apple_label}")
+    def row(ok: bool, label: str, value: str) -> str:
+        mark = "✓" if ok else "!"
+        return "  %s  %s%s" % (mark, _pad(label, 14), value)
+
+    print("\n" + LINE)
+    print("  环境自检")
+    print(LINE)
+    print(row(windows_ok, "系统", windows_label))
+    print(row(imports_ok, "运行库", "依赖完整" if imports_ok else "缺失或损坏，请重新安装依赖"))
+    print(row(ADB.exists(), "ADB", "已内置 platform-tools" if ADB.exists() else "缺失"))
+    print(row(apple_status == "RUNNING", "iPhone 驱动", apple_label))
     if devices:
-        states = "，".join(f"{d['serial']} [{d['state']}]" for d in devices)
-        print(f"  [OK] 安卓设备  {states}")
+        states = "，".join(f"{d['serial']}（{d['state']}）" for d in devices)
+        print(row(True, "安卓设备", states))
     elif _apple_device_present():
-        print("  [OK] iPhone    已检测到 USB 连接")
+        print(row(True, "iPhone", "已检测到 USB 连接"))
     else:
-        print("  [提示] 手机      暂未检测到，可先查看连接步骤")
-    print("=" * 62)
-    print(" 提示：Android 需要 USB 调试；iPhone 需要信任电脑和开发者模式。")
+        print(row(False, "手机", "暂未检测到，可先查看连接步骤"))
+    print(LINE)
+    print("  提示：Android 需开启 USB 调试；iPhone 需信任电脑并开启开发者模式")
     try:
-        choice = input(" 先看哪种手机的连接步骤？[1 安卓 / 2 iPhone / 3 两种 / 回车跳过]: ").strip()
+        choice = input("  先看哪种手机的连接步骤？[1 安卓 / 2 iPhone / 3 两种 / 回车跳过]: ").strip()
     except (EOFError, KeyboardInterrupt):
         choice = ""
     if choice == "1":
@@ -271,8 +301,8 @@ def _first_run_wizard(imports_ok: bool, devices: list[dict[str, str]]) -> None:
         _show_android_setup()
         _show_iphone_setup()
     else:
-        print("已跳过首次向导。以后可双击「连接向导.bat」重新查看。")
-    print("=" * 62)
+        print("  已跳过首次向导。以后可双击「连接向导.bat」重新查看。")
+    print(LINE)
 
 
 def _check_imports() -> tuple[bool, str]:
@@ -425,25 +455,28 @@ def _maybe_setup_apple_driver() -> None:
 
 
 def _print_report(imports_ok: bool, import_detail: str, missing: list[str]) -> None:
-    print("=" * 58)
-    print(" 汽水音乐自动化 · 便携版环境自检")
-    print("=" * 58)
-    print(f"  运行目录     {BASE}")
-    print(f"  Python       {sys.version.split()[0]}  ({PYTHON})")
-    print(f"  运行库       {'OK' if imports_ok else '缺失'}")
-    print(f"  adb          {'OK' if ADB.exists() else '缺失'}  ({ADB})")
-    print(f"  iPhone 驱动  {_apple_service_status()}")
+    def row(label: str, value: str) -> str:
+        return "  %s%s" % (_pad(label, 13), value)
+
+    print(LINE)
+    print("  环境自检")
+    print(LINE)
+    print(row("运行目录", BASE))
+    print(row("Python", "%s  ·  %s" % (sys.version.split()[0], PYTHON)))
+    print(row("运行库", "✓ 依赖完整" if imports_ok else "! 缺失，请安装 requirements.txt"))
+    print(row("ADB", ("✓ " if ADB.exists() else "! ") + str(ADB)))
+    print(row("iPhone 驱动", _apple_service_status()))
     devices = _adb_devices()
     if devices:
-        print("  安卓设备     " + "，".join(f"{d['serial']} [{d['state']}]" for d in devices))
+        print(row("安卓设备", "，".join(f"{d['serial']}（{d['state']}）" for d in devices)))
     else:
-        print("  安卓设备     未检测到")
+        print(row("安卓设备", "未检测到（插 USB 并允许调试）"))
     if missing:
-        print("  缺少文件     " + "，".join(missing))
+        print(row("缺少文件", "，".join(missing)))
     if not imports_ok and import_detail:
-        print("-" * 58)
+        print(LINE)
         print(import_detail)
-    print("=" * 58)
+    print(LINE)
 
 
 def main() -> int:
@@ -455,7 +488,10 @@ def main() -> int:
     parser.add_argument("--android-driver-help", action="store_true", help="显示安卓 USB 驱动说明")
     args = parser.parse_args()
 
-    print("\n汽水音乐自动化 · Android + iPhone 双平台控制台\n")
+    print()
+    print("  汽水音乐自动化  ·  Android / iPhone 双平台控制台")
+    print("  纯本地运行 · 不上传任何数据")
+    print()
 
     if args.install_iphone_driver:
         ok = _install_apple_driver()
