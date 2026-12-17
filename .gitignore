@@ -12,6 +12,12 @@ __pycache__/
 vip_state.json
 audio_state.json
 device_profile.local.json
+click_points.json
+.awake_state.json
+
+# Python 虚拟环境（几百 MB，不入库）
+.venv/
+venv/
 
 # 私有发布资源（仅保留在本机，不进入仓库）
 private/
@@ -21,9 +27,11 @@ reward/
 # 打包产物 / 第三方工具（体积大，走 Release 附件，不进仓库）
 dist/
 platform-tools/
+tools/
 packaging/cache/
 发布到GitHub.ps1
 _pkgtest*/
+*.zip
 
 # 临时日志
 _run_*.log
