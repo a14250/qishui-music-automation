@@ -140,14 +140,37 @@ python -m venv .venv
 
 ### 二、便携版
 
-本仓库不附带预编译的便携版二进制（体积大，且需与本机 Python / 驱动匹配）。如需便携版，在源码环境就绪后自行打包：
+**方式 A：直接下载**
+
+在 [Releases v1.6.0](https://github.com/a14250/qishui-music-automation/releases/tag/v1.6.0) 下载 `qishui-music-automation-v1.6.0-portable.zip`：
+
+| 项目 | 值 |
+| --- | --- |
+| 体积 | 231.8 MB（17783 个文件） |
+| SHA256 | `ebd5eb538e032b9c12c3aacc2dc4248b0741fb591059b9565e9ac3606815fc0c` |
+| 内含 | Python 3.12.10 运行时、OpenCV / NumPy / ONNX Runtime / RapidOCR / PyAV / cryptography / pymobiledevice3、`platform-tools\adb.exe`、`tools\scrcpy-server-v4.0.jar`、Google USB 驱动 |
+
+完整解压到硬盘任意目录后双击 `一键启动.bat`，**不要**在压缩包内直接运行。无需安装 Python、ADB 或 Android SDK。
+
+**方式 B：自行打包**
+
+`_build_package.py` 不是 PyInstaller 打包，而是把一个已就绪的内置运行时整体复制、补齐驱动与启动脚本后压成 zip。因此 `dist\汽水音乐自动化\` 下必须先存在：
+
+- `python\python.exe`：一份可独立运行的 CPython 3.11 / 3.12，并装好 `requirements.txt` 的全部依赖；
+- `platform-tools\adb.exe`。
+
+打包脚本运行前会自动用这份内置 Python 校验 OCR / iOS 依赖能否导入：
 
 ```bat
-.venv\Scripts\python.exe -m pip install pyinstaller
+:: 1) 把一份 Python 安装目录整个复制成内置运行时
+xcopy C:\Python312 dist\汽水音乐自动化\python /E /I /Y
+:: 2) 给它装齐依赖
+dist\汽水音乐自动化\python\python.exe -m pip install -r requirements.txt
+:: 3) 打包（--no-zip 只同步目录不压包）
 .venv\Scripts\python.exe _build_package.py
 ```
 
-产物在 `dist\qishui-music-automation-v1.6.0-portable.zip`，完整解压到硬盘后双击 `一键启动.bat` 运行，不要在压缩包内直接运行。
+产物在 `dist\qishui-music-automation-v1.6.0-portable.zip`。脚本会顺带写入 `version.json`（版本、构建时间、各依赖版本）、`一键启动.bat`、`双击启动.bat`、`环境自检.bat`、`连接向导.bat`、`使用说明.txt` 与空白的 `device_profile.json`，并清掉 `vip_state.json`、`audio_state.json`、`__pycache__` 等运行残留，保证打出来的包不含本机状态。
 
 ## 项目结构
 
