@@ -35,11 +35,11 @@
 
 | 指标 | 数值 |
 | --- | --- |
-| 修改文件 | 9 个 |
-| 新增行 / 删除行 | +2597 / −340 |
-| 新增文件 | `qishui_stream.py`（794 行）、`一键启动.bat`、`使用说明-先读我.txt`、`部署与修复记录.md` |
+| 相对上游全部变更 | 15 个文件，**+4529 / −452** |
+| 其中代码改动 | 9 个文件，+3446 / −333（`qishui_gui.py`、`qishui_auto.py`、`qishui_stream.py`、`launcher.py`、`_build_package.py`、`requirements.txt`、三个 `.bat`） |
+| 新增文件 | `qishui_stream.py`（858 行）、`一键启动.bat`、`使用说明-先读我.txt`、`部署与修复记录.md`（802 行）、`.editorconfig` |
 | 新增依赖 | `av>=14`（scrcpy H.264 解码，实时预览与识别取帧共用） |
-| 新增接口 | `GET /api/stream`、`GET /api/live`、`POST /api/tap`、`POST /api/swipe`、`POST /api/page_ocr`、`POST /api/stream`、`POST /api/points`、`POST /api/ocr` 相关扩展 |
+| 新增接口 | `GET /api/stream`、`GET /api/live`、`POST /api/tap`、`POST /api/swipe`、`POST /api/page_ocr`、`POST /api/stream`、`POST /api/points`、`/api/ocr` 扩展 |
 
 按主题归类：
 
