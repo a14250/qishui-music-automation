@@ -27,7 +27,7 @@
 - 镜像仓库的提交历史中，`aa08235 feat: 完善安卓/iOS 双平台、广告极速与便携版说明 (v1.4.0)` 由 **guyue1337** 本人提交；`4497cb5` 由 zengjian 追加。
 - 上游另致谢 [`cvabm/qishui`](https://github.com/cvabm/qishui) 提供的早期开源实现。
 
-本仓库保留上游的完整体提交历史（`git log` 可直接追溯），本分支的改动以独立提交叠加在 `4497cb5` 之后，`git diff 4497cb5..v1.6.0` 即为全部差异。
+本仓库保留上游的完整提交历史（`git log` 可直接追溯），本分支的改动以独立提交叠加在 `4497cb5` 之后，`git diff 4497cb5..v1.6.0` 即为全部差异。
 
 ## 相对上游的改动
 
@@ -140,7 +140,14 @@ python -m venv .venv
 
 ### 二、便携版
 
-Release 中的 `qishui-music-automation-v*-portable.zip` 内置 Python 运行时，完整解压到硬盘后双击 `一键启动.bat` 即可，不要直接在压缩包内运行。
+本仓库不附带预编译的便携版二进制（体积大，且需与本机 Python / 驱动匹配）。如需便携版，在源码环境就绪后自行打包：
+
+```bat
+.venv\Scripts\python.exe -m pip install pyinstaller
+.venv\Scripts\python.exe _build_package.py
+```
+
+产物在 `dist\qishui-music-automation-v1.6.0-portable.zip`，完整解压到硬盘后双击 `一键启动.bat` 运行，不要在压缩包内直接运行。
 
 ## 项目结构
 
