@@ -1,0 +1,34 @@
+汽水音乐自动化 · 源码版使用说明
+================================================
+
+【运行环境】
+  Windows 10 / 11 64 位
+  Python 3.11 或 3.12（不支持 3.13，OCR 库 rapidocr-onnxruntime 目前只到 3.12）
+  Android 手机：开启开发者选项与 USB 调试
+  iPhone：iOS 27.0 及以上可免签直连；iOS 17–26 需内置 WDA 向导
+
+【第一次使用】
+  1. 本目录已自带装好依赖的 .venv（Python 3.12.10），无需再安装 Python 或 pip 装包，也别删 .venv。
+     （只有换电脑 / 删了 .venv 时才需要：装 Python 3.11/3.12 勾选 Add to PATH，然后在本目录执行
+         python -m venv .venv
+         .venv\Scripts\python.exe -m pip install -r requirements.txt ）
+  2. 双击 “一键启动.bat”。启动器会自检环境、adb 与依赖，然后打开浏览器控制台。
+  3. 手机数据线连电脑，手机上点“允许 USB 调试”，控制台顶部选 Android → 读取 → 开始。
+
+【包里已自带】
+  .venv：Python 3.12 运行环境 + 全部依赖（opencv / numpy / rapidocr-onnxruntime / av / cryptography / pymobiledevice3）
+  platform-tools（adb 1.0.41），不用另外装 adb。
+  assets：iPhone 自签教程与 WDA.ipa。
+
+【常见问题】
+  · 提示找不到 Python：确认安装时勾了 PATH，或直接运行
+        .venv\Scripts\python.exe launcher.py
+  · 控制台读不到手机：换数据线 / USB 口；手机上重新允许调试；
+    设备管理器有黄色感叹号时安装手机厂商 USB 驱动。
+  · 端口 8788 被占用：程序会自动顺延端口，看控制台窗口打印的地址。
+  · 截图黑屏或没有画面：确认 adb devices 能看到设备，且手机上已允许调试。
+  · 想改参数：控制台右栏“设备与参数”可改 OCR 宽、序列号、adb 路径，改完点保存。
+
+【说明】
+  所有数据都在本机，不上传日志、截图或账号信息。
+  仅限个人学习与研究使用，请遵守平台条款与当地法律法规。
